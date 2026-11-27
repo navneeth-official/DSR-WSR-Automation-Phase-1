@@ -4,7 +4,7 @@ from decimal import Decimal
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.constants.teams import KNOWN_TEAM_NAMES
+from app.services.team_scope_service import TeamScopeService
 from app.models.jira_story import JiraStory
 from app.repositories.jira_story_repository import JiraStoryRepository
 from app.repositories.project_repository import ProjectRepository
@@ -30,10 +30,12 @@ class DsrService:
 
     def list_tracks_for_team(self, team_name: str) -> TeamTracksResponse:
         normalized = team_name.strip()
-        if normalized not in KNOWN_TEAM_NAMES:
-            raise HTTPException(status_code=404, detail=f"Team '{team_name}' not found")
-
+        scoped_ids = TeamScopeService(self._projects.db).project_ids_for_team_name(normalized)
         projects = self._projects.get_all()
+        if scoped_ids:
+            projects = [p for p in projects if p.project_id in scoped_ids]
+        else:
+            projects = []
         return TeamTracksResponse(
             team_name=normalized,
             tracks=[
@@ -55,6 +57,15 @@ class DsrService:
     ) -> TrackDsrResponse:
         project = self._projects.get_by_key(project_key)
         if project is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Track with project_key '{project_key}' not found",
+            )
+
+        scoped_ids = TeamScopeService(self._projects.db).project_ids_for_team_name(
+            team_name.strip()
+        )
+        if scoped_ids and project.project_id not in scoped_ids:
             raise HTTPException(
                 status_code=404,
                 detail=f"Track with project_key '{project_key}' not found",

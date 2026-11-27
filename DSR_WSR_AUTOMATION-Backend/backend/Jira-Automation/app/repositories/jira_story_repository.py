@@ -1,3 +1,4 @@
+from collections.abc import Collection
 from datetime import date
 from decimal import Decimal
 
@@ -159,7 +160,10 @@ class JiraStoryRepository:
         return list(self.db.scalars(stmt).unique().all())
 
     def get_for_wsr_date_range(
-        self, start_date: date, end_date: date
+        self,
+        start_date: date,
+        end_date: date,
+        project_ids: Collection[int] | None = None,
     ) -> list[JiraStory]:
         """
         Stories for a WSR week: sprints overlapping the report window, with the best
@@ -168,7 +172,12 @@ class JiraStoryRepository:
         Snapshot selection (per jira_key):
         1. Prefer the latest snapshot on or before ``end_date`` (as-of report week).
         2. If none exist, use the earliest snapshot after ``end_date`` (imported later).
+
+        When ``project_ids`` is set, only stories for those tracks (account scope) are included.
         """
+        if project_ids is not None and not project_ids:
+            return []
+
         sprint_overlaps = and_(
             Sprint.sprint_start_date.is_not(None),
             Sprint.sprint_end_date.is_not(None),
@@ -217,11 +226,13 @@ class JiraStoryRepository:
             )
             .options(joinedload(JiraStory.project), joinedload(JiraStory.sprint))
             .where(ranked.c.row_num == 1)
-            .order_by(
-                JiraStory.project_id,
-                JiraStory.sprint_id,
-                JiraStory.jira_key,
-            )
+        )
+        if project_ids is not None:
+            stmt = stmt.where(JiraStory.project_id.in_(set(project_ids)))
+        stmt = stmt.order_by(
+            JiraStory.project_id,
+            JiraStory.sprint_id,
+            JiraStory.jira_key,
         )
         return list(self.db.scalars(stmt).unique().all())
 
@@ -249,11 +260,13 @@ class JiraStoryRepository:
         title: str | None = None,
         completion: Decimal | float | int | None = None,
         comment: str | None | object = _UNSET,
+        team_id: int | None = None,
     ) -> JiraStory:
         """Insert or update a story snapshot for (jira_key, snapshot_date)."""
         project = self._projects.get_or_create(
             project_key=project_key,
             project_name=project_name,
+            team_id=team_id,
         )
         sprint = self._sprints.get_or_create(
             project_id=project.project_id,

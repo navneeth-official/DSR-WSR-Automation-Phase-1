@@ -4,12 +4,15 @@ Everything the app persists (WSR templates, generated decks, content JSON, manif
 validation reports and annotated images) is read from / written to SharePoint through
 this module. The local work directory (``app.paths.OUTPUT_DIR``) is a disposable cache.
 
-Folder layout (all configurable, see ``app/config.py``)::
+Per-account folder layout (when ``X-Team-Name`` is set on the request)::
 
-    Shared Documents/WSR Template/   <id>.pptx + <id>.json        (templates)
-    Shared Documents/WSR/            WSR_<start>_<end>[_vN].pptx   (decks)
-    Shared Documents/WSR/_data/      content JSON, preview text, manifest,
-                                     <stem>_validation/ report + annotated PNGs
+    Shared Documents/<Account>/WSR Template/   WSR templates
+    Shared Documents/<Account>/WSR/            WSR decks + ``_data`` sidecars
+    Shared Documents/<Account>/Cadence Template/
+    Shared Documents/<Account>/Cadence/        cadence decks + ``_data``
+
+Legacy flat folders (no account context — scripts / unmigrated env) remain configurable
+via ``app/config.py`` environment variables.
 
 SharePoint is mandatory: when it is not configured every call raises
 ``StorageNotConfiguredError`` (surfaced by the API as HTTP 503) instead of silently
@@ -33,6 +36,7 @@ import requests
 
 from app.config import get_settings
 from app.services import sharepoint_upload_service as sp
+from app.services.storage_team_context import get_storage_team_name
 
 logger = logging.getLogger(__name__)
 
@@ -78,13 +82,60 @@ def require_storage() -> None:
         )
 
 
+ACCOUNT_WSR_TEMPLATE_DIR = "WSR Template"
+ACCOUNT_WSR_DECKS_DIR = "WSR"
+ACCOUNT_CADENCE_TEMPLATE_DIR = "Cadence Template"
+ACCOUNT_CADENCE_DECKS_DIR = "Cadence"
+
+
+def _account_documents_root() -> str:
+    configured = get_settings().sharepoint_account_root.strip().strip("/")
+    return configured or "Shared Documents"
+
+
+def _account_folder_path(team_name: str, leaf: str) -> str:
+    segment = team_name.strip()
+    if not segment:
+        raise ValueError("team_name is required for account-scoped SharePoint paths")
+    return f"{_account_documents_root()}/{segment}/{leaf.strip().strip('/')}"
+
+
 def decks_folder() -> str:
-    return sp._upload_folder().strip("/")
+    team = get_storage_team_name()
+    if team:
+        return _account_folder_path(team, ACCOUNT_WSR_DECKS_DIR)
+    return sp._legacy_wsr_decks_folder()
 
 
 def templates_folder() -> str:
+    team = get_storage_team_name()
+    if team:
+        return _account_folder_path(team, ACCOUNT_WSR_TEMPLATE_DIR)
     configured = get_settings().sharepoint_template_folder.strip().strip("/")
     return configured or "Shared Documents/WSR Template"
+
+
+def cadence_templates_folder() -> str:
+    team = get_storage_team_name()
+    if team:
+        return _account_folder_path(team, ACCOUNT_CADENCE_TEMPLATE_DIR)
+    configured = get_settings().sharepoint_cadence_template_folder.strip().strip("/")
+    return configured or "Shared Documents/Cadence Template"
+
+
+def cadence_decks_folder() -> str:
+    team = get_storage_team_name()
+    if team:
+        return _account_folder_path(team, ACCOUNT_CADENCE_DECKS_DIR)
+    configured = get_settings().sharepoint_cadence_folder.strip().strip("/")
+    return configured or "Shared Documents/Cadence"
+
+
+def cadence_data_folder() -> str:
+    configured = get_settings().sharepoint_cadence_data_folder.strip().strip("/")
+    if configured:
+        return configured
+    return f"{cadence_decks_folder()}/_data"
 
 
 def data_folder() -> str:

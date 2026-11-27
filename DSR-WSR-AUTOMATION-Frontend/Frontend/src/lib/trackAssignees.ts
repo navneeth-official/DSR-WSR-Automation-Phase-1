@@ -15,11 +15,14 @@ export function formatActivityDatePhrase(
   return { preposition: "between", phrase: `${start} and ${end}` };
 }
 
+export type RovoTrackRef = { project_key: string; project_name: string };
+
 export function buildRovoRequestText(params: {
   assignees: string[];
   activityStart: string;
   activityEnd: string;
   snapshotDate: string;
+  tracks?: RovoTrackRef[];
 }): string {
   const names = params.assignees.filter((a) => a.trim());
   const assigneeLines =
@@ -27,6 +30,15 @@ export function buildRovoRequestText(params: {
       ? names.map((n) => `* ${n}`).join("\n")
       : "* (select assignees above)";
   const activity = formatActivityDatePhrase(params.activityStart, params.activityEnd);
+  const trackLines =
+    params.tracks && params.tracks.length > 0
+      ? params.tracks
+          .map(
+            (t) =>
+              `* project_key "${t.project_key}" → project_name "${t.project_name}"`,
+          )
+          .join("\n")
+      : "* (define tracks in the Tracks tab first)";
 
   return `Retrieve all Jira issues assigned to:
 
@@ -65,6 +77,10 @@ For each issue return the following fields exactly as shown:
   "snapshot_date": ""
 }
 \`\`\`
+
+Use these exact project_key / project_name pairs for this account:
+
+${trackLines}
 
 Rules:
 

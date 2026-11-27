@@ -1,3 +1,5 @@
+import { apiFetch } from "@/api/http";
+
 export interface EmployeeTrackItem {
   employee_id: number;
   employee_name: string;
@@ -34,7 +36,7 @@ export async function fetchEmployeesByTrack(
   const params = new URLSearchParams();
   if (options.activeOnly) params.set("active_only", "true");
   const qs = params.toString();
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/employees/track/${trackId}${qs ? `?${qs}` : ""}`,
   );
   if (!res.ok) throw new Error(await parseError(res));
@@ -48,7 +50,7 @@ export async function fetchEmployeesByTeam(
   const params = new URLSearchParams();
   if (options.activeOnly) params.set("active_only", "true");
   const qs = params.toString();
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/employees/team/${encodeURIComponent(teamName)}${qs ? `?${qs}` : ""}`,
   );
   if (!res.ok) throw new Error(await parseError(res));
@@ -78,7 +80,7 @@ export interface AssignTrackPayload {
 export async function fetchEmployeeById(
   employeeId: number,
 ): Promise<EmployeeDetailResponse> {
-  const res = await fetch(`/api/employees/${employeeId}`);
+  const res = await apiFetch(`/api/employees/${employeeId}`);
   if (!res.ok) throw new Error(await parseError(res));
   return res.json() as Promise<EmployeeDetailResponse>;
 }
@@ -86,7 +88,7 @@ export async function fetchEmployeeById(
 export async function createEmployee(
   payload: CreateEmployeePayload,
 ): Promise<EmployeeTrackItem> {
-  const res = await fetch("/api/employees", {
+  const res = await apiFetch("/api/employees", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -104,7 +106,7 @@ export async function assignTrackToEmployee(
   employeeId: number,
   payload: AssignTrackPayload,
 ): Promise<EmployeeTrackItem> {
-  const res = await fetch(`/api/employees/${employeeId}/tracks`, {
+  const res = await apiFetch(`/api/employees/${employeeId}/tracks`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -121,7 +123,7 @@ export async function updateEmployeeTrack(
   trackId: number,
   isActive: boolean,
 ): Promise<EmployeeTrackItem> {
-  const res = await fetch(`/api/employees/${employeeId}/tracks/${trackId}`, {
+  const res = await apiFetch(`/api/employees/${employeeId}/tracks/${trackId}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ is_active: isActive }),
@@ -134,7 +136,7 @@ export async function removeEmployeeTrack(
   employeeId: number,
   trackId: number,
 ): Promise<void> {
-  const res = await fetch(`/api/employees/${employeeId}/tracks/${trackId}`, {
+  const res = await apiFetch(`/api/employees/${employeeId}/tracks/${trackId}`, {
     method: "DELETE",
   });
   if (!res.ok) throw new Error(await parseError(res));

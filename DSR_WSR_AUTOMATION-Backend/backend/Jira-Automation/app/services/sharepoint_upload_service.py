@@ -127,8 +127,15 @@ def _build_sharepoint_children_url(folder: str) -> str:
     return f"{_build_sharepoint_item_url(folder, '')}/children"
 
 
-def _upload_folder() -> str:
+def _legacy_wsr_decks_folder() -> str:
     return get_settings().sharepoint_upload_folder.strip() or "Shared Documents/WSR"
+
+
+def _decks_folder() -> str:
+    """Account-scoped WSR deck folder when ``X-Team-Name`` is bound."""
+    from app.services import sharepoint_storage as storage
+
+    return storage.decks_folder()
 
 
 def normalize_sharepoint_item(payload: dict[str, Any]) -> dict[str, Any]:
@@ -160,7 +167,7 @@ def upload_ppt_to_sharepoint(
         raise FileNotFoundError(f"PPT not found: {ppt_path}")
 
     filename = remote_filename or ppt_path.name
-    url = _build_sharepoint_upload_url(_upload_folder(), filename)
+    url = _build_sharepoint_upload_url(_decks_folder(), filename)
     token = get_sharepoint_access_token()
 
     logger.info("Uploading %s to SharePoint: %s", filename, url)
@@ -197,7 +204,7 @@ def get_sharepoint_item_metadata(filename: str) -> dict[str, Any]:
     Raises FileNotFoundError when the file is not in SharePoint, RuntimeError for
     any other Graph failure.
     """
-    url = _build_sharepoint_item_url(_upload_folder(), filename)
+    url = _build_sharepoint_item_url(_decks_folder(), filename)
     token = get_sharepoint_access_token()
     response = requests.get(
         url,
@@ -219,7 +226,7 @@ def download_ppt_from_sharepoint(filename: str, destination: Path) -> Path:
     The file is written to a sibling temp file first so a failed or partial download
     never corrupts the existing local deck.
     """
-    url = _build_sharepoint_upload_url(_upload_folder(), filename)
+    url = _build_sharepoint_upload_url(_decks_folder(), filename)
     token = get_sharepoint_access_token()
     response = requests.get(
         url,

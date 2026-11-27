@@ -61,7 +61,7 @@ export function LoginPage({ onSuccess, onNavigateToSignup, successMessage }: Log
                   className="h-8 w-8 object-contain drop-shadow-md"
                 />
                 <p className="text-lg font-bold text-white tracking-wide">
-                  HEB Status Tracker
+                  Status Tracker
                 </p>
               </div>
               <p className="text-sm font-medium text-gray-200">Sign in</p>

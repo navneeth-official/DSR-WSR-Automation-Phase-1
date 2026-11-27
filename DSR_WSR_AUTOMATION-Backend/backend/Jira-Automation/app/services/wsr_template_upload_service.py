@@ -31,6 +31,7 @@ from app.paths import (
     wsr_template_preview_dir,
 )
 from app.services import sharepoint_storage as storage
+from app.services.storage_team_context import team_name_query_suffix
 from app.services.ppt_slide_images import export_all_slides_to_png, list_all_slide_indices
 from app.utils.safe_fs import prepare_preview_directory, remove_directory
 
@@ -199,7 +200,7 @@ def build_template_preview_image_url(
         url = f"{url}&template_id={template_id}"
     if version is not None:
         url = f"{url}&v={version}"
-    return url
+    return url + team_name_query_suffix()
 
 
 def build_template_thumbnail_url(*, template_id: str, version: int | None = None) -> str:
@@ -209,7 +210,7 @@ def build_template_thumbnail_url(*, template_id: str, version: int | None = None
     )
     if version is not None:
         url = f"{url}&v={version}"
-    return url
+    return url + team_name_query_suffix()
 
 
 def _build_template_info(

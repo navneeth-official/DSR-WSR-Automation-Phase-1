@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Layers } from "lucide-react";
 import {
   createTrack,
   fetchTracks,
   updateTrack,
+  type KeyActivitiesStatusSource,
   type TrackResponse,
 } from "@/api/dsr";
 
@@ -12,12 +13,55 @@ const inputClass =
 const selectClass =
   "text-sm border border-gray-200 rounded-lg px-2 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-brand-red/20 focus:border-brand-red/50";
 
+const PROJECT_KEY_MAX_LEN = 32;
+const PROJECT_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
 function deriveProjectKey(name: string): string {
   const trimmed = name.trim();
   if (!trimmed) return "";
-  const parts = trimmed.split(/\s+/);
-  if (parts.length === 1) return parts[0].toUpperCase();
-  return parts[0].toUpperCase();
+  const parts = trimmed
+    .split(/\s+/)
+    .map((w) => w.replace(/[^a-zA-Z0-9]/g, ""))
+    .filter(Boolean);
+  if (parts.length === 0) return "";
+  if (parts.length === 1) {
+    return parts[0].toUpperCase().slice(0, PROJECT_KEY_MAX_LEN);
+  }
+  const acronym = parts
+    .map((w) => w.charAt(0))
+    .join("")
+    .toUpperCase();
+  if (acronym.length >= 2) {
+    return acronym.slice(0, PROJECT_KEY_MAX_LEN);
+  }
+  return parts.join("").toUpperCase().slice(0, PROJECT_KEY_MAX_LEN);
+}
+
+/** Prefer acronym; fall back to compact name or suffix if the key is taken. */
+function deriveUniqueProjectKey(name: string, tracks: TrackResponse[]): string {
+  const base = deriveProjectKey(name);
+  if (base && !trackKeyExists(tracks, base)) return base;
+
+  const compact = name
+    .trim()
+    .split(/\s+/)
+    .map((w) => w.replace(/[^a-zA-Z0-9]/g, ""))
+    .filter(Boolean)
+    .join("")
+    .toUpperCase()
+    .slice(0, PROJECT_KEY_MAX_LEN);
+  if (compact && compact !== base && !trackKeyExists(tracks, compact)) {
+    return compact;
+  }
+
+  let n = 2;
+  const seed = base || compact || "TRACK";
+  let candidate = `${seed}${n}`.slice(0, PROJECT_KEY_MAX_LEN);
+  while (trackKeyExists(tracks, candidate)) {
+    n += 1;
+    candidate = `${seed}${n}`.slice(0, PROJECT_KEY_MAX_LEN);
+  }
+  return candidate;
 }
 
 function trackNameExists(tracks: TrackResponse[], name: string): boolean {
@@ -36,29 +80,72 @@ function trackKeyExists(tracks: TrackResponse[], key: string): boolean {
   );
 }
 
+function normalizeKeyInput(value: string): string {
+  return value.trim().toUpperCase().slice(0, PROJECT_KEY_MAX_LEN);
+}
+
 export function TrackEditorPanel({
   onChanged,
 }: {
   onChanged?: (message?: string) => void;
 }) {
   const [trackName, setTrackName] = useState("");
+  const [projectKey, setProjectKey] = useState("");
+  const [keyManuallyEdited, setKeyManuallyEdited] = useState(false);
   const [isActive, setIsActive] = useState(true);
+  const [kaStatusSource, setKaStatusSource] =
+    useState<KeyActivitiesStatusSource>("in_progress");
   const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null);
+  const [savedProjectKey, setSavedProjectKey] = useState("");
   const [savedIsActive, setSavedIsActive] = useState(true);
+  const [savedKaStatusSource, setSavedKaStatusSource] =
+    useState<KeyActivitiesStatusSource>("in_progress");
   const [existingTracks, setExistingTracks] = useState<TrackResponse[]>([]);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [loadingTracks, setLoadingTracks] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const skipKeySuggestRef = useRef(false);
 
   const isExisting = selectedTrackId !== null;
 
+  const suggestedProjectKey = useMemo(() => {
+    const trimmed = trackName.trim();
+    if (!trimmed) return "";
+    return deriveUniqueProjectKey(trimmed, existingTracks);
+  }, [trackName, existingTracks]);
+
+  useEffect(() => {
+    if (isExisting || skipKeySuggestRef.current) return;
+    if (keyManuallyEdited) return;
+    if (!trackName.trim()) {
+      setProjectKey("");
+      return;
+    }
+    setProjectKey(suggestedProjectKey);
+  }, [isExisting, keyManuallyEdited, suggestedProjectKey, trackName]);
+
   const hasUnsavedChanges = useMemo(() => {
     if (isExisting) {
-      return isActive !== savedIsActive;
+      return (
+        isActive !== savedIsActive || kaStatusSource !== savedKaStatusSource
+      );
     }
-    return trackName.trim() !== "" || !isActive;
-  }, [isExisting, isActive, savedIsActive, trackName]);
+    return (
+      trackName.trim() !== "" ||
+      projectKey.trim() !== "" ||
+      !isActive ||
+      kaStatusSource !== "in_progress"
+    );
+  }, [
+    isExisting,
+    isActive,
+    savedIsActive,
+    kaStatusSource,
+    savedKaStatusSource,
+    trackName,
+    projectKey,
+  ]);
 
   const refreshTrackList = useCallback(() => {
     setLoadingTracks(true);
@@ -81,21 +168,41 @@ export function TrackEditorPanel({
   }, [refreshTrackList]);
 
   const resetForm = () => {
+    skipKeySuggestRef.current = true;
     setTrackName("");
+    setProjectKey("");
+    setKeyManuallyEdited(false);
     setIsActive(true);
+    setKaStatusSource("in_progress");
     setSelectedTrackId(null);
+    setSavedProjectKey("");
     setSavedIsActive(true);
+    setSavedKaStatusSource("in_progress");
     setPickerOpen(false);
     setError("");
+    queueMicrotask(() => {
+      skipKeySuggestRef.current = false;
+    });
   };
 
   const applyExistingTrack = (track: TrackResponse) => {
+    skipKeySuggestRef.current = true;
     setSelectedTrackId(track.project_id);
     setTrackName(track.project_name);
+    setProjectKey(track.project_key);
+    setSavedProjectKey(track.project_key);
     setIsActive(track.is_active);
     setSavedIsActive(track.is_active);
+    const ka =
+      track.key_activities_status_source === "to_do" ? "to_do" : "in_progress";
+    setKaStatusSource(ka);
+    setSavedKaStatusSource(ka);
+    setKeyManuallyEdited(true);
     setPickerOpen(false);
     setError("");
+    queueMicrotask(() => {
+      skipKeySuggestRef.current = false;
+    });
   };
 
   const handleSelectExisting = (trackId: number) => {
@@ -105,18 +212,28 @@ export function TrackEditorPanel({
 
   const handleSaveNew = async () => {
     const trimmed = trackName.trim();
+    const key = normalizeKeyInput(projectKey);
     if (!trimmed) {
       setError("Track name is required.");
       return;
     }
+    if (!key) {
+      setError("Jira project key is required.");
+      return;
+    }
+    if (!PROJECT_KEY_PATTERN.test(key)) {
+      setError(
+        "Use letters, numbers, hyphens, or underscores (e.g. TJDATA, COST).",
+      );
+      return;
+    }
 
-    const projectKey = deriveProjectKey(trimmed);
     if (trackNameExists(existingTracks, trimmed)) {
       setError(`Track "${trimmed}" already exists (case-insensitive match).`);
       return;
     }
-    if (trackKeyExists(existingTracks, projectKey)) {
-      setError(`Track key "${projectKey}" already exists (case-insensitive match).`);
+    if (trackKeyExists(existingTracks, key)) {
+      setError(`Track key "${key}" already exists (case-insensitive match).`);
       return;
     }
 
@@ -124,9 +241,10 @@ export function TrackEditorPanel({
     setError("");
     try {
       await createTrack({
-        project_key: projectKey,
+        project_key: key,
         project_name: trimmed,
         is_active: isActive,
+        key_activities_status_source: kaStatusSource,
       });
       onChanged?.("Track created successfully.");
       resetForm();
@@ -144,14 +262,33 @@ export function TrackEditorPanel({
     setSaving(true);
     setError("");
     try {
-      if (isActive !== savedIsActive) {
-        const updated = await updateTrack(selectedTrackId, { is_active: isActive });
+      const payload: {
+        is_active?: boolean;
+        key_activities_status_source?: KeyActivitiesStatusSource;
+      } = {};
+      if (isActive !== savedIsActive) payload.is_active = isActive;
+      if (kaStatusSource !== savedKaStatusSource) {
+        payload.key_activities_status_source = kaStatusSource;
+      }
+      if (Object.keys(payload).length > 0) {
+        const updated = await updateTrack(selectedTrackId, payload);
         applyExistingTrack(updated);
-        onChanged?.(
-          isActive
-            ? "Track activated successfully."
-            : "Track set to inactive. Active assignees on this track were deactivated.",
-        );
+        const msgs: string[] = [];
+        if (payload.is_active !== undefined) {
+          msgs.push(
+            isActive
+              ? "Track activated."
+              : "Track set to inactive (assignees deactivated).",
+          );
+        }
+        if (payload.key_activities_status_source !== undefined) {
+          msgs.push(
+            kaStatusSource === "to_do"
+              ? "Key Activities now use To Do stories (priority order)."
+              : "Key Activities now use In Progress stories (priority order).",
+          );
+        }
+        onChanged?.(msgs.join(" "));
       }
       refreshTrackList();
     } catch (err: unknown) {
@@ -163,6 +300,7 @@ export function TrackEditorPanel({
 
   const handleCancelExisting = () => {
     setIsActive(savedIsActive);
+    setKaStatusSource(savedKaStatusSource);
     setError("");
   };
 
@@ -175,7 +313,7 @@ export function TrackEditorPanel({
         <p className="text-[11px] text-gray-500 mt-0.5">
           {isExisting
             ? "Update active status for an existing track, then save."
-            : "Create a new track in the projects table."}
+            : "Enter the display name and the same Jira project key Rovo will return in JSON."}
         </p>
       </div>
 
@@ -189,7 +327,7 @@ export function TrackEditorPanel({
               if (!isExisting) setTrackName(e.target.value);
             }}
             readOnly={isExisting}
-            placeholder="e.g. Cost Core Service"
+            placeholder="e.g. TJ Analytics Platform"
             className={`${inputClass} flex-1 min-w-0 ${isExisting ? "bg-gray-50 text-gray-700" : ""}`}
           />
           <div className="relative flex-shrink-0">
@@ -240,6 +378,52 @@ export function TrackEditorPanel({
 
       {(trackName.trim() || isExisting) && (
         <div className="space-y-1">
+          <label className="text-[11px] font-medium text-gray-500">
+            Jira / Rovo project key
+          </label>
+          <input
+            type="text"
+            value={isExisting ? savedProjectKey : projectKey}
+            onChange={(e) => {
+              if (isExisting) return;
+              setKeyManuallyEdited(true);
+              setProjectKey(normalizeKeyInput(e.target.value));
+            }}
+            readOnly={isExisting}
+            placeholder="e.g. TJDATA"
+            className={`${inputClass} font-mono uppercase ${isExisting ? "bg-gray-50 text-gray-700" : ""}`}
+            aria-describedby="track-key-hint"
+          />
+          {!isExisting && suggestedProjectKey ? (
+            <div className="flex flex-wrap items-center gap-2 mt-1">
+              <p id="track-key-hint" className="text-[10px] text-gray-400 flex-1 min-w-[12rem]">
+                Must match <code className="text-gray-600">project_key</code> in Rovo JSON
+                (e.g. <span className="font-mono">{suggestedProjectKey}</span> is only a
+                suggestion).
+              </p>
+              {keyManuallyEdited && projectKey !== suggestedProjectKey ? (
+                <button
+                  type="button"
+                  className="text-[10px] text-brand-red hover:underline"
+                  onClick={() => {
+                    setKeyManuallyEdited(false);
+                    setProjectKey(suggestedProjectKey);
+                  }}
+                >
+                  Use suggested key
+                </button>
+              ) : null}
+            </div>
+          ) : isExisting ? (
+            <p id="track-key-hint" className="text-[10px] text-gray-400 mt-1">
+              Keys are fixed after creation so imported stories stay aligned.
+            </p>
+          ) : null}
+        </div>
+      )}
+
+      {(trackName.trim() || isExisting) && (
+        <div className="space-y-1">
           <label className="text-[11px] font-medium text-gray-500">Status</label>
           <select
             value={isActive ? "active" : "inactive"}
@@ -249,6 +433,30 @@ export function TrackEditorPanel({
             <option value="active">Active</option>
             <option value="inactive">Inactive</option>
           </select>
+        </div>
+      )}
+
+      {(trackName.trim() || isExisting) && (
+        <div className="space-y-1">
+          <label className="text-[11px] font-medium text-gray-500">
+            Key Activities source (WSR)
+          </label>
+          <select
+            value={kaStatusSource}
+            onChange={(e) =>
+              setKaStatusSource(
+                e.target.value === "to_do" ? "to_do" : "in_progress",
+              )
+            }
+            className={`${selectClass} w-full`}
+          >
+            <option value="in_progress">In Progress — priority order</option>
+            <option value="to_do">To Do — priority order</option>
+          </select>
+          <p className="text-[10px] text-gray-400 mt-0.5">
+            Controls which story status fills Key Activities bullets on WSR slides
+            for this track.
+          </p>
         </div>
       )}
 

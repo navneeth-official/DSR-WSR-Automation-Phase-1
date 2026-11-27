@@ -1,4 +1,4 @@
-# Google App Engine — HEB Status Tracker (React / Vite frontend)
+# Google App Engine — Status Tracker (React / Vite frontend)
 #
 # Prerequisites (run once per GCP project):
 #   gcloud auth login

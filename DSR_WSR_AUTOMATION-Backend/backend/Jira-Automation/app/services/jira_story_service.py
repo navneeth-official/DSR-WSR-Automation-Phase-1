@@ -18,18 +18,55 @@ from app.services.title_generator import suggest_regenerated_titles
 from app.services.rovo_import import infer_completion
 
 
+def _filter_by_scope(
+    stories: list[JiraStory],
+    project_ids: frozenset[int] | None,
+) -> list[JiraStory]:
+    if project_ids is None:
+        return stories
+    return [s for s in stories if s.project_id in project_ids]
+
+
+def _ensure_track_allowed(
+    track_id: int,
+    project_ids: frozenset[int] | None,
+) -> None:
+    if project_ids is not None and track_id not in project_ids:
+        raise HTTPException(
+            status_code=403,
+            detail="This track is not available for your account.",
+        )
+
+
+def _ensure_story_allowed(
+    story: JiraStory | None,
+    project_ids: frozenset[int] | None,
+    *,
+    jira_key: str,
+) -> None:
+    if story is None:
+        raise HTTPException(status_code=404, detail=f"Story '{jira_key}' not found")
+    if project_ids is not None and story.project_id not in project_ids:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Story '{jira_key}' not found",
+        )
+
+
 class JiraStoryService:
     """Read, create, and update Jira story snapshots from the frontend."""
 
-    def __init__(self, db: Session) -> None:
+    def __init__(self, db: Session, *, team_id: int | None = None) -> None:
         self._stories = JiraStoryRepository(db)
         self._projects = ProjectRepository(db)
+        self._team_id = team_id
 
     def list_stories(
         self,
         *,
         snapshot_date: date | None = None,
         all_versions: bool = False,
+        project_ids: frozenset[int] | None = None,
     ) -> JiraStoryListResponse:
         if snapshot_date is not None:
             stories = self._stories.get_all_for_snapshot_date(snapshot_date)
@@ -37,20 +74,34 @@ class JiraStoryService:
             stories = self._stories.get_all_versions()
         else:
             stories = self._stories.get_all_latest()
+        stories = _filter_by_scope(stories, project_ids)
         return _to_list_response(stories)
 
-    def list_story_history(self, jira_key: str) -> JiraStoryListResponse:
+    def list_story_history(
+        self,
+        jira_key: str,
+        *,
+        project_ids: frozenset[int] | None = None,
+    ) -> JiraStoryListResponse:
         stories = self._stories.get_history_by_key(jira_key)
+        if not stories:
+            raise HTTPException(status_code=404, detail=f"Story '{jira_key}' not found")
+        stories = _filter_by_scope(stories, project_ids)
         if not stories:
             raise HTTPException(status_code=404, detail=f"Story '{jira_key}' not found")
         return _to_list_response(stories)
 
     def list_stories_by_track_id(
-        self, track_id: int, *, all_versions: bool = False
+        self,
+        track_id: int,
+        *,
+        all_versions: bool = False,
+        project_ids: frozenset[int] | None = None,
     ) -> JiraStoryListResponse:
         project = self._projects.get_by_id(track_id)
         if project is None:
             raise HTTPException(status_code=404, detail=f"Track with id '{track_id}' not found")
+        _ensure_track_allowed(track_id, project_ids)
 
         if all_versions:
             stories = self._stories.get_all_by_project_id(track_id)
@@ -62,34 +113,52 @@ class JiraStoryService:
         self,
         track_id: int,
         dsr_date: date,
+        *,
+        project_ids: frozenset[int] | None = None,
     ) -> JiraStoryListResponse:
         """Stories for View DSR: latest per key in sprints active on ``dsr_date``."""
         project = self._projects.get_by_id(track_id)
         if project is None:
             raise HTTPException(status_code=404, detail=f"Track with id '{track_id}' not found")
+        _ensure_track_allowed(track_id, project_ids)
 
         stories = self._stories.get_dsr_stories_for_track(track_id, dsr_date)
         return _to_list_response(stories)
 
     def list_stories_by_assignee(
-        self, assignee: str, *, all_versions: bool = False
+        self,
+        assignee: str,
+        *,
+        all_versions: bool = False,
+        project_ids: frozenset[int] | None = None,
     ) -> JiraStoryListResponse:
         if all_versions:
             stories = self._stories.get_all_by_assignee(assignee)
         else:
             stories = self._stories.get_latest_by_assignee(assignee)
+        stories = _filter_by_scope(stories, project_ids)
         return _to_list_response(stories)
 
     def list_stories_by_sprint_id(
-        self, sprint_id: int, *, all_versions: bool = False
+        self,
+        sprint_id: int,
+        *,
+        all_versions: bool = False,
+        project_ids: frozenset[int] | None = None,
     ) -> JiraStoryListResponse:
         if all_versions:
             stories = self._stories.get_all_by_sprint_id(sprint_id)
         else:
             stories = self._stories.get_latest_by_sprint_id(sprint_id)
+        stories = _filter_by_scope(stories, project_ids)
         return _to_list_response(stories)
 
-    def create_story(self, body: JiraStorySaveRequest) -> JiraStoryResponse:
+    def create_story(
+        self,
+        body: JiraStorySaveRequest,
+        *,
+        project_ids: frozenset[int] | None = None,
+    ) -> JiraStoryResponse:
         snapshot_date = body.snapshot_date or date.today()
         if self._stories.get_by_key_and_date(body.jira_key, snapshot_date) is not None:
             raise HTTPException(
@@ -100,36 +169,54 @@ class JiraStoryService:
                 ),
             )
 
+        self._ensure_body_track_in_scope(body, project_ids)
         story = self._save_story(body, snapshot_date=snapshot_date)
         reloaded = self._stories.get_by_key_and_date(story.jira_key, story.snapshot_date)
         return _to_response(reloaded or story)
 
-    def update_story_from_body(self, body: JiraStorySaveRequest) -> JiraStoryResponse:
+    def update_story_from_body(
+        self,
+        body: JiraStorySaveRequest,
+        *,
+        project_ids: frozenset[int] | None = None,
+    ) -> JiraStoryResponse:
         snapshot_date = body.snapshot_date or date.today()
         if not self._stories.story_exists(body.jira_key):
             raise HTTPException(status_code=404, detail=f"Story '{body.jira_key}' not found")
 
+        self._ensure_body_track_in_scope(body, project_ids)
         story = self._save_story(body, snapshot_date=snapshot_date)
         reloaded = self._stories.get_by_key_and_date(story.jira_key, story.snapshot_date)
         return _to_response(reloaded or story)
 
-    def update_story(self, jira_key: str, body: JiraStorySaveRequest) -> JiraStoryResponse:
+    def update_story(
+        self,
+        jira_key: str,
+        body: JiraStorySaveRequest,
+        *,
+        project_ids: frozenset[int] | None = None,
+    ) -> JiraStoryResponse:
         if body.jira_key != jira_key:
             raise HTTPException(
                 status_code=400,
                 detail="jira_key in URL must match jira_key in request body",
             )
-        return self.update_story_from_body(body)
+        return self.update_story_from_body(body, project_ids=project_ids)
 
-    def add_story_comment(self, jira_key: str, comment: str) -> JiraStoryResponse:
+    def add_story_comment(
+        self,
+        jira_key: str,
+        comment: str,
+        *,
+        project_ids: frozenset[int] | None = None,
+    ) -> JiraStoryResponse:
         """Append a developer comment as a new snapshot version (never overwrites prior rows)."""
         text = comment.strip()
         if not text:
             raise HTTPException(status_code=400, detail="Comment cannot be empty")
 
         latest = self._stories.get_latest_by_key(jira_key)
-        if latest is None:
-            raise HTTPException(status_code=404, detail=f"Story '{jira_key}' not found")
+        _ensure_story_allowed(latest, project_ids, jira_key=jira_key)
 
         snapshot_date = self._next_snapshot_date(jira_key)
         body = _story_to_save_request(latest)
@@ -149,13 +236,13 @@ class JiraStoryService:
         jira_key: str,
         *,
         snapshot_date: date | None = None,
+        project_ids: frozenset[int] | None = None,
     ) -> TitleSuggestionsResponse:
         snap = snapshot_date or date.today()
         story = self._stories.get_by_key_and_date(jira_key, snap)
         if story is None:
             story = self._stories.get_latest_by_key(jira_key)
-        if story is None:
-            raise HTTPException(status_code=404, detail=f"Story '{jira_key}' not found")
+        _ensure_story_allowed(story, project_ids, jira_key=jira_key)
 
         suggestions = suggest_regenerated_titles(story)
         return TitleSuggestionsResponse(
@@ -164,6 +251,21 @@ class JiraStoryService:
             title=story.title,
             suggestions=suggestions,
         )
+
+    def _ensure_body_track_in_scope(
+        self,
+        body: JiraStorySaveRequest,
+        project_ids: frozenset[int] | None,
+    ) -> None:
+        if project_ids is None:
+            return
+        project_key, project_name = _resolve_track(body.track)
+        project = self._projects.get_by_key(project_key)
+        if project is None:
+            project = self._projects.get_by_name_ci(project_name)
+        if project is None:
+            raise HTTPException(status_code=400, detail="Unknown track for this story")
+        _ensure_track_allowed(project.project_id, project_ids)
 
     def _save_story(self, body: JiraStorySaveRequest, *, snapshot_date: date) -> JiraStory:
         project_key, project_name = _resolve_track(body.track)
@@ -208,6 +310,8 @@ class JiraStoryService:
         }
         if "comment" in body.model_fields_set:
             upsert_kwargs["comment"] = body.comment
+        if self._team_id is not None:
+            upsert_kwargs["team_id"] = self._team_id
 
         story = self._stories.upsert(**upsert_kwargs)
         return self._stories.persist_generated_title(story)

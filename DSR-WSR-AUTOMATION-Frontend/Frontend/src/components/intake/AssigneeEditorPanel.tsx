@@ -18,8 +18,6 @@ import {
   updateEmployeeTrack,
 } from "@/api/employees";
 
-const DEFAULT_TEAM = "HEB";
-
 interface TrackRow {
   project_id: number;
   project_name: string;
@@ -84,9 +82,11 @@ function InactiveTrackWarning() {
 
 export function AssigneeEditorPanel({
   trackCatalog,
+  teamName,
   onChanged,
 }: {
   trackCatalog: TrackListItem[];
+  teamName: string;
   onChanged?: (message?: string) => void;
 }) {
   const [name, setName] = useState("");
@@ -132,10 +132,10 @@ export function AssigneeEditorPanel({
   }, []);
 
   const refreshEmployeeList = useCallback(() => {
-    void fetchEmployeesByTeam(DEFAULT_TEAM).then((response) => {
+    void fetchEmployeesByTeam(teamName).then((response) => {
       setExistingEmployees(uniqueEmployeesFromRows(response.employees));
     });
-  }, []);
+  }, [teamName]);
 
   useEffect(() => {
     refreshEmployeeList();
@@ -239,7 +239,7 @@ export function AssigneeEditorPanel({
       const [first, ...rest] = trackRows;
       const created = await createEmployee({
         employee_name: trimmed,
-        team_name: DEFAULT_TEAM,
+        team_name: teamName,
         project_id: first.project_id,
         is_active: first.is_active,
       });
@@ -338,7 +338,7 @@ export function AssigneeEditorPanel({
         <p className="text-[11px] text-gray-500 mt-0.5">
           {isExisting
             ? "Update track assignments and active status, then save."
-            : `Create a new assignee and link to tracks (${DEFAULT_TEAM}).`}
+            : `Create a new assignee and link to tracks (${teamName}).`}
         </p>
       </div>
 

@@ -60,6 +60,23 @@ class EmployeeRepository:
                 filtered.append(employee)
         return filtered
 
+    def list_project_ids_for_team(
+        self,
+        team_id: int,
+        *,
+        active_only: bool = True,
+    ) -> list[int]:
+        stmt = (
+            select(EmployeeTrack.project_id)
+            .join(Employee, Employee.employee_id == EmployeeTrack.employee_id)
+            .where(Employee.team_id == team_id)
+        )
+        if active_only:
+            stmt = stmt.where(EmployeeTrack.is_active.is_(True))
+        rows = self.db.scalars(stmt).all()
+        # Preserve order, de-dupe
+        return list(dict.fromkeys(rows))
+
     def list_employees_for_track(
         self,
         project_id: int,

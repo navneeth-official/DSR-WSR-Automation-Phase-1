@@ -1,5 +1,5 @@
 /**
- * Authorized users for the HEB Status Tracker UI.
+ * Legacy local-only auth stub (production uses /api/auth).
  * Replace / extend this list (or move to backend auth) when integrating SSO.
  */
 export type AuthUser = {

@@ -1,9 +1,71 @@
 import os
 from functools import lru_cache
+from pathlib import Path
+from urllib.parse import quote_plus, urlparse, urlunparse
 
 from dotenv import load_dotenv
 
-load_dotenv()
+_JIRA_AUTOMATION_ROOT = Path(__file__).resolve().parents[1]
+_MONOREPO_ROOT = _JIRA_AUTOMATION_ROOT.parents[2]
+_env_loaded = False
+
+load_dotenv(_JIRA_AUTOMATION_ROOT / ".env")
+if not os.environ.get("DATABASE_URL", "").strip():
+    load_dotenv(_MONOREPO_ROOT / ".env")
+
+
+def load_app_env() -> None:
+    """Load monorepo and backend .env for monthly_report / SQLAlchemy helpers."""
+    global _env_loaded
+    if _env_loaded:
+        return
+    load_dotenv(_MONOREPO_ROOT / ".env")
+    load_dotenv(_JIRA_AUTOMATION_ROOT / ".env", override=False)
+    _env_loaded = True
+
+
+def normalize_database_url(url: str) -> str:
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg2://" + url[len("postgresql://") :]
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg2://" + url[len("postgres://") :]
+    return url
+
+
+def resolve_database_url() -> str:
+    """SQLAlchemy URL from DATABASE_URL and/or POSTGRES_* (used by monthly_report)."""
+    load_app_env()
+    user = os.getenv("POSTGRES_USER", "postgres").strip()
+    password = os.getenv("POSTGRES_PASSWORD", "postgres").strip()
+    host = os.getenv("POSTGRES_HOST", "localhost").strip()
+    port = os.getenv("POSTGRES_PORT", "5432").strip()
+    database = os.getenv("POSTGRES_DB", "dsr_wsr_db").strip()
+
+    url = os.getenv("DATABASE_URL", "").strip()
+    if not url:
+        safe_password = quote_plus(password) if password else ""
+        auth = f"{quote_plus(user)}:{safe_password}" if safe_password else quote_plus(user)
+        return normalize_database_url(f"postgresql://{auth}@{host}:{port}/{database}")
+
+    parsed = urlparse(url)
+    scheme = parsed.scheme.replace("+psycopg2", "").replace("+psycopg", "")
+    if scheme not in ("postgresql", "postgres"):
+        return normalize_database_url(url)
+
+    if not parsed.password and password:
+        hostname = parsed.hostname or host
+        netloc_host = hostname
+        parsed_port = parsed.port or (int(port) if port.isdigit() else None)
+        if parsed_port:
+            netloc_host = f"{netloc_host}:{parsed_port}"
+        username = parsed.username or user
+        netloc = f"{quote_plus(username)}:{quote_plus(password)}@{netloc_host}"
+        path = parsed.path or f"/{database}"
+        url = urlunparse(
+            ("postgresql", netloc, path, parsed.params, parsed.query, parsed.fragment)
+        )
+
+    return normalize_database_url(url)
 
 
 class Settings:
@@ -63,6 +125,10 @@ class Settings:
         "SHAREPOINT_UPLOAD_ENABLED", ""
     ).lower() in ("1", "true", "yes")
     sharepoint_site_id: str = os.getenv("SHAREPOINT_SITE_ID", "")
+    # Document library root for per-account folders (Shared Documents/<Account>/…)
+    sharepoint_account_root: str = os.getenv(
+        "SHAREPOINT_ACCOUNT_ROOT", "Shared Documents"
+    )
     sharepoint_upload_folder: str = os.getenv(
         "SHAREPOINT_UPLOAD_FOLDER", "Shared Documents/WSR"
     )
@@ -72,6 +138,13 @@ class Settings:
     sharepoint_template_folder: str = os.getenv(
         "SHAREPOINT_TEMPLATE_FOLDER", "Shared Documents/WSR Template"
     )
+    sharepoint_cadence_template_folder: str = os.getenv(
+        "SHAREPOINT_CADENCE_TEMPLATE_FOLDER", "Shared Documents/Cadence Template"
+    )
+    sharepoint_cadence_folder: str = os.getenv(
+        "SHAREPOINT_CADENCE_FOLDER", "Shared Documents/Cadence"
+    )
+    sharepoint_cadence_data_folder: str = os.getenv("SHAREPOINT_CADENCE_DATA_FOLDER", "")
     # Sidecar files for each deck (content JSON, preview text, manifest, validation
     # report + annotated images). Blank -> "<SHAREPOINT_UPLOAD_FOLDER>/_data".
     sharepoint_data_folder: str = os.getenv("SHAREPOINT_DATA_FOLDER", "")

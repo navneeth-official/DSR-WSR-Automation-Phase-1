@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+import os
+import random
 import re
+import time
 from typing import Any
 
 from openai import AzureOpenAI, OpenAI
@@ -276,18 +279,106 @@ def _openai_user_content_to_gemini_parts(
     return parts
 
 
+def llm_credentials_help() -> str:
+    return (
+        "Set GEMINI_API_KEY (Google AI Studio), or AZURE_OPENAI_ENDPOINT + "
+        "AZURE_OPENAI_API_KEY, or OPENAI_API_KEY in Jira-Automation .env. "
+        "For accomplishments-only Gemini via OpenAI-compatible API, add a local "
+        "app/services/llm_accomplishments_local.py (gitignored)."
+    )
+
+
+def _is_transient_llm_error(exc: BaseException) -> bool:
+    status = getattr(exc, "status_code", None)
+    response = getattr(exc, "response", None)
+    if status is None and response is not None:
+        status = getattr(response, "status_code", None)
+    if status in {408, 429, 500, 502, 503, 504}:
+        return True
+    text = str(exc).lower()
+    markers = (
+        "503",
+        "429",
+        "unavailable",
+        "high demand",
+        "overloaded",
+        "resource_exhausted",
+        "temporarily",
+        "timeout",
+        "timed out",
+    )
+    return any(marker in text for marker in markers)
+
+
+def chat_completion_with_retries(
+    client: Any,
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    max_tokens: int,
+    temperature: float = 0.3,
+    response_format: dict[str, Any] | None = None,
+    max_attempts: int | None = None,
+    initial_delay_s: float | None = None,
+) -> Any:
+    attempts = max_attempts
+    if attempts is None:
+        attempts = int(os.environ.get("LLM_RETRY_ATTEMPTS", "4") or "4")
+    delay = initial_delay_s
+    if delay is None:
+        delay = float(os.environ.get("LLM_RETRY_INITIAL_DELAY_S", "1.5") or "1.5")
+
+    last_error: BaseException | None = None
+    current_delay = delay
+    for attempt in range(1, attempts + 1):
+        try:
+            kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            }
+            if response_format is not None:
+                kwargs["response_format"] = response_format
+            return client.chat.completions.create(**kwargs)
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            if not _is_transient_llm_error(exc) or attempt >= attempts:
+                break
+            time.sleep(current_delay * (0.5 + random.random()))
+            current_delay = min(current_delay * 2, 30.0)
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("LLM request failed with no exception detail")
+
+
+def _try_local_accomplishments_client() -> tuple[Any, str] | tuple[None, None]:
+    """Optional gitignored module: Gemini for accomplishments when Azure/OpenAI unset."""
+    try:
+        from app.services.llm_accomplishments_local import create_accomplishments_llm_client
+    except ImportError:
+        return None, None
+    return create_accomplishments_llm_client()
+
+
 # Backward-compatible aliases used by older imports.
 def create_llm_client() -> tuple[OpenAI | AzureOpenAI, str] | tuple[None, None]:
-    return create_openai_client()
+    client, model = create_openai_client()
+    if client is not None and model:
+        return client, model
+    return _try_local_accomplishments_client()
 
 
 __all__ = [
+    "chat_completion_with_retries",
     "complete_text",
     "complete_vision_json",
     "create_gemini_client",
     "create_llm_client",
     "create_openai_client",
     "llm_configured",
+    "llm_credentials_help",
     "resolve_llm_provider",
     "resolve_text_model",
     "resolve_vision_model",

@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_db
+from app.api.deps import get_db, require_team_name_header
 from app.schemas.wsr import (
     WsrContentSlide,
     WsrGenerateRequest,
@@ -158,6 +158,7 @@ def check_wsr_generation_route(
 def generate_wsr(
     body: WsrGenerateRequest,
     db: Session = Depends(get_db),
+    team_name: str = Depends(require_team_name_header),
 ) -> WsrJobStartResponse:
     """
     Queue WSR generation on a background thread.
@@ -200,6 +201,7 @@ def generate_wsr(
         start_date=body.start_date,
         end_date=body.end_date,
         template_id=body.template_id,
+        team_name=team_name,
         force=body.force,
     )
     return WsrJobStartResponse(
@@ -393,13 +395,19 @@ def run_wsr_validation_route(
     start_date: date = Query(..., description="WSR week start (Monday)"),
     end_date: date = Query(..., description="WSR week end (Friday)"),
     variant: int = Query(1, ge=1, description="WSR deck variant (1=primary, 2=V2, …)"),
+    team_name: str = Depends(require_team_name_header),
 ) -> dict:
     """(Re)run validation for an existing deck in the background."""
     try:
         deck_store.ensure_local_deck(start_date, end_date, variant)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="No deck found for this week.") from exc
-    return start_validation_job(start_date=start_date, end_date=end_date, variant=variant)
+    return start_validation_job(
+        start_date=start_date,
+        end_date=end_date,
+        variant=variant,
+        team_name=team_name,
+    )
 
 
 @router.post("/revalidate", response_model=WsrRevalidateResponse)

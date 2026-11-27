@@ -155,7 +155,8 @@ def find_delivery_slide(prs):
             return slide
     raise ValueError(
         "No Delivery Updates slide in template: need a chart plus a table with sprint "
-        "placeholders ({{TC}}, {{CC}}, {{SC}} / {{RC}}, {{PC}} ...)"
+        "placeholders ({{TC}}, {{CC}}, {{SC}} / {{RC}}, {{PC}} ...). "
+        "Ended sprint tables must include {{SC}}; in-progress tables use {{RC}} and/or {{PC}}."
     )
 
 

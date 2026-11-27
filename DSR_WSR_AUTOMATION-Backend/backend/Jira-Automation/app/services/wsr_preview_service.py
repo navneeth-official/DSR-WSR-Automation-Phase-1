@@ -12,6 +12,7 @@ from app.services.ppt_slide_images import (
     list_all_slide_indices,
 )
 from app.services import wsr_deck_store as deck_store
+from app.services.deck_thumbnail_service import ensure_first_slide_thumbnail
 from app.services.wsr_variant_service import resolve_variant_paths
 
 
@@ -169,18 +170,29 @@ def resolve_preview_image_path(
     slide_index: int,
     variant: int = 1,
 ) -> Path:
-    image_path = (
-        wsr_preview_dir(start_date, end_date, variant=variant)
-        / f"slide_{slide_index:02d}.png"
-    )
-    if not image_path.is_file():
-        # Cache was cleaned: pull the deck from SharePoint and render it again.
-        try:
+    paths = resolve_variant_paths(start_date, end_date, variant)
+    preview_dir = wsr_preview_dir(start_date, end_date, variant=variant)
+    image_path = preview_dir / f"slide_{slide_index:02d}.png"
+    if image_path.is_file() and paths.ppt_path.is_file():
+        if image_path.stat().st_mtime + 2 >= paths.ppt_path.stat().st_mtime:
+            return image_path
+
+    try:
+        if not paths.ppt_path.is_file():
+            deck_store.ensure_local_deck(start_date, end_date, variant)
+        if slide_index == 1:
+            thumb = ensure_first_slide_thumbnail(paths.ppt_path, preview_dir)
+            if thumb and thumb.is_file():
+                return thumb
+        else:
             export_wsr_slide_previews(
-                start_date=start_date, end_date=end_date, variant=variant, use_cache=True
+                start_date=start_date,
+                end_date=end_date,
+                variant=variant,
+                use_cache=False,
             )
-        except Exception:  # noqa: BLE001 - reported as "not found" below
-            pass
+    except Exception:  # noqa: BLE001 - reported as "not found" below
+        pass
     if not image_path.is_file():
         raise FileNotFoundError(f"Preview image not found: {image_path.name}")
     return image_path

@@ -3,7 +3,7 @@ from datetime import date
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_db
+from app.api.deps import assert_path_team_matches_header, get_db, require_team_name_header
 from app.schemas.dsr import TeamTracksResponse, TrackDsrResponse
 from app.services.dsr_service import DsrService
 
@@ -11,8 +11,13 @@ router = APIRouter(prefix="/api", tags=["dsr"])
 
 
 @router.get("/teams/{team_name}/tracks", response_model=TeamTracksResponse)
-def list_team_tracks(team_name: str, db: Session = Depends(get_db)) -> TeamTracksResponse:
+def list_team_tracks(
+    team_name: str,
+    db: Session = Depends(get_db),
+    header_team: str = Depends(require_team_name_header),
+) -> TeamTracksResponse:
     """List all tracks (projects) under a team for the sidebar."""
+    assert_path_team_matches_header(team_name, header_team)
     return DsrService(db).list_tracks_for_team(team_name)
 
 

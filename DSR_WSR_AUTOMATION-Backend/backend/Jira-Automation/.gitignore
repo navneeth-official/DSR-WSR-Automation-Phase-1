@@ -1,4 +1,6 @@
 # Secrets and local config
+# Local Gemini accomplishments bypass (not for GitHub)
+app/services/llm_accomplishments_local.py
 .env
 .env.local
 .env.docker

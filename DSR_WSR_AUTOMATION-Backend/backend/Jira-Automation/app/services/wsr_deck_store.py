@@ -1,6 +1,6 @@
 """Publish / hydrate generated WSR decks and their sidecar files via SharePoint.
 
-* The ``.pptx`` deck lives in ``SHAREPOINT_UPLOAD_FOLDER`` (default ``Shared Documents/WSR``).
+* The ``.pptx`` deck lives in the account folder ``Shared Documents/<Team>/WSR`` when scoped.
 * Sidecars (content JSON, preview text, week manifest) live in the ``_data`` sub-folder.
 * The local work dir only caches these files; ``ensure_local_deck`` downloads a deck again
   whenever the cache was cleaned (restart purge, new VM, …).

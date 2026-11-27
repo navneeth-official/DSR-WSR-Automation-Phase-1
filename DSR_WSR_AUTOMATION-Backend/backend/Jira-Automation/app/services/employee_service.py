@@ -1,10 +1,10 @@
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.constants.teams import KNOWN_TEAM_NAMES
 from app.models.employee import Employee, EmployeeTrack
 from app.repositories.employee_repository import EmployeeRepository
 from app.repositories.project_repository import ProjectRepository
+from app.services.team_scope_service import TeamScopeService
 from app.schemas.employee import (
     EmployeeCreateRequest,
     EmployeeDetailResponse,
@@ -29,15 +29,19 @@ class EmployeeService:
         active_only: bool = False,
     ) -> EmployeeTrackListResponse:
         normalized = team_name.strip()
-        if normalized not in KNOWN_TEAM_NAMES:
-            raise HTTPException(status_code=404, detail=f"Team '{team_name}' not found")
-
         team = self._employees.get_team_by_name(normalized)
         if team is None:
             raise HTTPException(status_code=404, detail=f"Team '{team_name}' not found in database")
 
+        scoped_ids = TeamScopeService(self._employees.db).project_ids_for_team_name(
+            normalized
+        )
         employees = self._employees.list_employees_for_team(team.team_id, active_only=active_only)
-        rows = _flatten_employee_tracks(employees, active_only=active_only)
+        rows = _flatten_employee_tracks(
+            employees,
+            active_only=active_only,
+            scoped_project_ids=scoped_ids,
+        )
         return EmployeeTrackListResponse(count=len(rows), employees=rows)
 
     def list_by_track(
@@ -45,7 +49,10 @@ class EmployeeService:
         track_id: int,
         *,
         active_only: bool = False,
+        team_name: str | None = None,
     ) -> EmployeeTrackListResponse:
+        if team_name:
+            TeamScopeService(self._employees.db).assert_project_in_scope(team_name, track_id)
         project = self._projects.get_by_id(track_id)
         if project is None:
             raise HTTPException(status_code=404, detail=f"Track with id '{track_id}' not found")
@@ -57,16 +64,29 @@ class EmployeeService:
         rows = [_to_track_response(assignment) for assignment in assignments]
         return EmployeeTrackListResponse(count=len(rows), employees=rows)
 
-    def get_employee(self, employee_id: int) -> EmployeeDetailResponse:
+    def get_employee(
+        self, employee_id: int, *, team_name: str | None = None
+    ) -> EmployeeDetailResponse:
         employee = self._employees.get_employee_by_id(employee_id)
         if employee is None:
             raise HTTPException(status_code=404, detail=f"Employee '{employee_id}' not found")
+        if team_name:
+            TeamScopeService(self._employees.db).assert_employee_in_team(
+                team_name, employee.team_id
+            )
 
+        scoped_ids: frozenset[int] | None = None
+        if team_name:
+            scoped_ids = TeamScopeService(self._employees.db).project_ids_for_team_name(
+                team_name
+            )
         tracks = []
         for assignment in sorted(
             employee.track_assignments,
             key=lambda a: (a.project.project_name if a.project else "", a.project_id),
         ):
+            if scoped_ids and assignment.project_id not in scoped_ids:
+                continue
             assignment.employee = employee
             tracks.append(_to_track_response(assignment))
         return EmployeeDetailResponse(
@@ -79,9 +99,6 @@ class EmployeeService:
 
     def create_employee(self, body: EmployeeCreateRequest) -> EmployeeTrackResponse:
         normalized_team = body.team_name.strip()
-        if normalized_team not in KNOWN_TEAM_NAMES:
-            raise HTTPException(status_code=404, detail=f"Team '{body.team_name}' not found")
-
         team = self._employees.get_team_by_name(normalized_team)
         if team is None:
             raise HTTPException(
@@ -95,6 +112,9 @@ class EmployeeService:
                 status_code=404,
                 detail=f"Track with project_id '{body.project_id}' not found",
             )
+        TeamScopeService(self._employees.db).assert_project_in_scope(
+            normalized_team, body.project_id
+        )
 
         employee_name = body.employee_name.strip()
         existing_employee = self._employees.get_employee_by_name_ci(team.team_id, employee_name)
@@ -125,16 +145,26 @@ class EmployeeService:
         self,
         employee_id: int,
         body: EmployeeTrackAssignRequest,
+        *,
+        team_name: str | None = None,
     ) -> EmployeeTrackResponse:
         employee = self._employees.get_employee_by_id(employee_id)
         if employee is None:
             raise HTTPException(status_code=404, detail=f"Employee '{employee_id}' not found")
+        if team_name:
+            TeamScopeService(self._employees.db).assert_employee_in_team(
+                team_name, employee.team_id
+            )
 
         project = self._projects.get_by_id(body.project_id)
         if project is None:
             raise HTTPException(
                 status_code=404,
                 detail=f"Track with project_id '{body.project_id}' not found",
+            )
+        if team_name:
+            TeamScopeService(self._employees.db).assert_project_in_scope(
+                team_name, body.project_id
             )
 
         existing = self._employees.get_track_assignment(employee_id, body.project_id)
@@ -161,7 +191,16 @@ class EmployeeService:
         employee_id: int,
         track_id: int,
         body: EmployeeTrackUpdateRequest,
+        *,
+        team_name: str | None = None,
     ) -> EmployeeTrackResponse:
+        employee = self._employees.get_employee_by_id(employee_id)
+        if employee is None:
+            raise HTTPException(status_code=404, detail=f"Employee '{employee_id}' not found")
+        if team_name:
+            scope = TeamScopeService(self._employees.db)
+            scope.assert_employee_in_team(team_name, employee.team_id)
+            scope.assert_project_in_scope(team_name, track_id)
         assignment = self._employees.get_track_assignment(employee_id, track_id)
         if assignment is None:
             raise HTTPException(
@@ -172,17 +211,29 @@ class EmployeeService:
                 ),
             )
 
-        employee = self._employees.get_employee_by_id(employee_id)
         project = self._projects.get_by_id(track_id)
-        if employee is None or project is None:
-            raise HTTPException(status_code=404, detail="Employee or track not found")
+        if project is None:
+            raise HTTPException(status_code=404, detail="Track not found")
 
         updated = self._employees.update_track_assignment(assignment, is_active=body.is_active)
         updated.employee = employee
         updated.project = project
         return _to_track_response(updated)
 
-    def remove_track_assignment(self, employee_id: int, track_id: int) -> None:
+    def remove_track_assignment(
+        self,
+        employee_id: int,
+        track_id: int,
+        *,
+        team_name: str | None = None,
+    ) -> None:
+        if team_name:
+            employee = self._employees.get_employee_by_id(employee_id)
+            if employee is None:
+                raise HTTPException(status_code=404, detail=f"Employee '{employee_id}' not found")
+            scope = TeamScopeService(self._employees.db)
+            scope.assert_employee_in_team(team_name, employee.team_id)
+            scope.assert_project_in_scope(team_name, track_id)
         assignment = self._employees.get_track_assignment(employee_id, track_id)
         if assignment is None:
             raise HTTPException(
@@ -199,6 +250,7 @@ def _flatten_employee_tracks(
     employees: list[Employee],
     *,
     active_only: bool,
+    scoped_project_ids: frozenset[int] | None = None,
 ) -> list[EmployeeTrackResponse]:
     """Flatten employees → assignment rows.
 
@@ -230,6 +282,12 @@ def _flatten_employee_tracks(
             continue
 
         for assignment in assignments:
+            if (
+                scoped_project_ids
+                and assignment.project_id is not None
+                and assignment.project_id not in scoped_project_ids
+            ):
+                continue
             if active_only and not assignment.is_active:
                 continue
             if active_only and assignment.project is not None and not assignment.project.is_active:

@@ -12,6 +12,7 @@ from typing import Any, Literal
 from app.database import SessionLocal
 from app.services.wsr_revalidate_service import record_validation_fingerprint_from_sharepoint
 from app.services.wsr_service import generate_wsr_deck
+from app.services.storage_team_context import run_with_storage_team
 from app.services.wsr_validation_service import (
     begin_validation,
     get_validation_status,
@@ -56,6 +57,7 @@ def start_wsr_job(
     start_date: date,
     end_date: date,
     template_id: str,
+    team_name: str,
     force: bool = False,
 ) -> WsrJob:
     """Queue WSR generation on a background thread."""
@@ -74,58 +76,58 @@ def start_wsr_job(
         _jobs[job_id] = job
 
     def _run() -> None:
-        with _lock:
-            job.status = "running"
-            job.started_at = time.time()
-            job.error = None
-            job.result = None
+        def work() -> None:
+            with _lock:
+                job.status = "running"
+                job.started_at = time.time()
+                job.error = None
+                job.result = None
 
-        db = SessionLocal()
-        variant = 1
-        generated = False
-        try:
-            result = generate_wsr_deck(
-                db,
-                start_date=start_date,
-                end_date=end_date,
-                template_id=job.template_id,
-            )
-            variant = int(result.get("variant") or 1)
-            # Mark validation pending *before* the job reads "completed" so the UI
-            # never sees a stale or missing report in between.
+            db = SessionLocal()
+            variant = 1
+            generated = False
             try:
-                begin_validation(start_date, end_date, variant=variant)
-            except Exception:  # noqa: BLE001
-                logger.exception("Could not mark validation as pending")
-            with _lock:
-                job.status = "completed"
-                job.result = result
-                job.finished_at = time.time()
-            generated = True
-        except Exception as exc:
-            with _lock:
-                job.status = "failed"
-                job.error = str(exc)
-                job.finished_at = time.time()
-        finally:
-            db.close()
+                result = generate_wsr_deck(
+                    db,
+                    start_date=start_date,
+                    end_date=end_date,
+                    template_id=job.template_id,
+                    team_name=team_name,
+                )
+                variant = int(result.get("variant") or 1)
+                try:
+                    begin_validation(start_date, end_date, variant=variant)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Could not mark validation as pending")
+                with _lock:
+                    job.status = "completed"
+                    job.result = result
+                    job.finished_at = time.time()
+                generated = True
+            except Exception as exc:
+                with _lock:
+                    job.status = "failed"
+                    job.error = str(exc)
+                    job.finished_at = time.time()
+            finally:
+                db.close()
 
-        if generated:
-            # Validation never changes the job status; failures are recorded on disk.
-            summary = run_wsr_validation(
-                start_date,
-                end_date,
-                variant=variant,
-                template_id=job.template_id,
-            )
-            if summary is not None:
-                # Lets the first "Re-check deck" skip work when SharePoint is unchanged.
-                record_validation_fingerprint_from_sharepoint(
+            if generated:
+                summary = run_wsr_validation(
                     start_date,
                     end_date,
                     variant=variant,
                     template_id=job.template_id,
                 )
+                if summary is not None:
+                    record_validation_fingerprint_from_sharepoint(
+                        start_date,
+                        end_date,
+                        variant=variant,
+                        template_id=job.template_id,
+                    )
+
+        run_with_storage_team(team_name.strip(), work)
 
     threading.Thread(target=_run, name=f"wsr-{job_id}", daemon=True).start()
     return job
@@ -136,6 +138,7 @@ def start_validation_job(
     start_date: date,
     end_date: date,
     variant: int = 1,
+    team_name: str,
 ) -> dict[str, Any]:
     """Run validation on an already generated deck (background). Returns current status."""
     with _lock:
@@ -145,7 +148,10 @@ def start_validation_job(
         begin_validation(start_date, end_date, variant=variant)
 
     def _run() -> None:
-        run_wsr_validation(start_date, end_date, variant=variant)
+        run_with_storage_team(
+            team_name.strip(),
+            lambda: run_wsr_validation(start_date, end_date, variant=variant),
+        )
 
     name = f"wsr-validate-{start_date}_{end_date}_v{variant}"
     threading.Thread(target=_run, name=name, daemon=True).start()

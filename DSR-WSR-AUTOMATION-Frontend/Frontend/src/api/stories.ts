@@ -1,3 +1,5 @@
+import { apiFetch } from "@/api/http";
+
 export interface JiraStoryApiResponse {
   jira_key: string;
   project_id: number;
@@ -274,15 +276,59 @@ export function storiesToRecords(
 export async function fetchAllStories(
   options: { latestOnly?: boolean } = { latestOnly: true },
 ): Promise<JiraStoryListResponse> {
-  const res = await fetch(`/api/stories${allVersionsQuery(options)}`);
+  const res = await apiFetch(`/api/stories${allVersionsQuery(options)}`);
   return parseStoryList(res, options);
+}
+
+export async function fetchStoriesForSnapshotDate(
+  snapshotDate: string,
+): Promise<JiraStoryListResponse> {
+  const snap = snapshotDate.slice(0, 10);
+  const res = await apiFetch(
+    `/api/stories?snapshot_date=${encodeURIComponent(snap)}&all_versions=true`,
+  );
+  if (!res.ok) throw new Error(await parseError(res));
+  const data = (await res.json()) as JiraStoryListResponse;
+  return { count: data.stories.length, stories: data.stories };
+}
+
+export interface ImportSnapshotConflict {
+  jira_key: string;
+  snapshot_date: string;
+}
+
+/** Rows that would get HTTP 409 on create (same jira_key + snapshot_date already in DB). */
+export async function findImportSnapshotConflicts(
+  rows: JiraStoryRecord[],
+): Promise<ImportSnapshotConflict[]> {
+  const bySnapshot = new Map<string, JiraStoryRecord[]>();
+  for (const row of rows) {
+    const key = (row.jira_key || "").trim();
+    if (!key) continue;
+    const snap = (row.snapshot_date?.slice(0, 10) || todayIsoDate()).slice(0, 10);
+    const list = bySnapshot.get(snap) ?? [];
+    list.push(row);
+    bySnapshot.set(snap, list);
+  }
+
+  const conflicts: ImportSnapshotConflict[] = [];
+  for (const [snap, group] of bySnapshot) {
+    const existing = await fetchStoriesForSnapshotDate(snap);
+    const existingKeys = new Set(existing.stories.map((s) => s.jira_key));
+    for (const row of group) {
+      if (existingKeys.has(row.jira_key)) {
+        conflicts.push({ jira_key: row.jira_key, snapshot_date: snap });
+      }
+    }
+  }
+  return conflicts;
 }
 
 export async function fetchStoriesByTrack(
   trackId: number,
   options: { latestOnly?: boolean } = { latestOnly: true },
 ): Promise<JiraStoryListResponse> {
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/stories/track/${trackId}${allVersionsQuery(options)}`,
   );
   return parseStoryList(res, options);
@@ -294,7 +340,7 @@ export async function fetchDsrStoriesByTrack(
   dsrDate: string,
 ): Promise<JiraStoryListResponse> {
   const snap = dsrDate.slice(0, 10);
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/stories/track/${trackId}/dsr?dsr_date=${encodeURIComponent(snap)}`,
   );
   if (!res.ok) throw new Error(await parseError(res));
@@ -306,7 +352,7 @@ export async function fetchStoriesByAssignee(
   assignee: string,
   options: { latestOnly?: boolean } = { latestOnly: true },
 ): Promise<JiraStoryListResponse> {
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/stories/assignee/${encodeURIComponent(assignee)}${allVersionsQuery(options)}`,
   );
   return parseStoryList(res, options);
@@ -316,14 +362,14 @@ export async function fetchStoriesBySprint(
   sprintId: number,
   options: { latestOnly?: boolean } = { latestOnly: true },
 ): Promise<JiraStoryListResponse> {
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/stories/sprint/${sprintId}${allVersionsQuery(options)}`,
   );
   return parseStoryList(res, options);
 }
 
 export async function fetchStoryHistory(jiraKey: string): Promise<JiraStoryListResponse> {
-  const res = await fetch(`/api/stories/${encodeURIComponent(jiraKey)}/history`);
+  const res = await apiFetch(`/api/stories/${encodeURIComponent(jiraKey)}/history`);
   if (!res.ok) throw new Error(await parseError(res));
   const data = (await res.json()) as JiraStoryListResponse;
   return { count: data.stories.length, stories: data.stories };
@@ -333,7 +379,7 @@ export async function addStoryComment(
   jiraKey: string,
   comment: string,
 ): Promise<JiraStoryApiResponse> {
-  const res = await fetch(`/api/stories/${encodeURIComponent(jiraKey)}/comment`, {
+  const res = await apiFetch(`/api/stories/${encodeURIComponent(jiraKey)}/comment`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ comment }),
@@ -343,7 +389,7 @@ export async function addStoryComment(
 }
 
 export async function createStory(payload: StorySavePayload): Promise<JiraStoryApiResponse> {
-  const res = await fetch("/api/stories", {
+  const res = await apiFetch("/api/stories", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -353,7 +399,7 @@ export async function createStory(payload: StorySavePayload): Promise<JiraStoryA
 }
 
 export async function updateStory(payload: StorySavePayload): Promise<JiraStoryApiResponse> {
-  const res = await fetch("/api/stories", {
+  const res = await apiFetch("/api/stories", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -375,7 +421,7 @@ export async function regenerateStoryTitle(
 ): Promise<TitleSuggestionsResponse> {
   const snap = snapshotDate?.slice(0, 10);
   const qs = snap ? `?snapshot_date=${encodeURIComponent(snap)}` : "";
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/stories/${encodeURIComponent(jiraKey)}/regenerate-title${qs}`,
     { method: "POST" },
   );
@@ -384,6 +430,35 @@ export async function regenerateStoryTitle(
 }
 
 /** Persist intake rows to the API; titles are generated server-side on create. */
+export interface SprintDatesPayload {
+  sprint_start_date: string;
+  sprint_end_date: string;
+}
+
+export async function updateSprintDates(
+  projectId: number,
+  sprintName: string,
+  payload: SprintDatesPayload,
+): Promise<{
+  sprint_id: number;
+  project_id: number;
+  sprint_name: string;
+  sprint_start_date: string | null;
+  sprint_end_date: string | null;
+}> {
+  const qs = new URLSearchParams({
+    project_id: String(projectId),
+    sprint_name: sprintName,
+  });
+  const res = await apiFetch(`/api/sprints/dates?${qs.toString()}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return res.json();
+}
+
 export async function importStories(
   payload: JiraStoryRecord[] | Record<string, unknown>,
 ): Promise<{ imported: number; keys: string[]; stories: JiraStoryApiResponse[] }> {

@@ -1,16 +1,17 @@
 import { useState, useCallback, useRef, useEffect, useMemo, Fragment } from "react";
+import type { AuthUser } from "@/api/auth";
 import { catalogToImportedTracks, fetchTeamTracks, isViewDsrSidebarTrack, type TrackListItem } from "@/api/dsr";
+import { setAuthSession } from "@/auth/authSession";
 import {
   addStoryComment,
   apiStoryToRecord,
   createStory,
   dedupeLatestRecords,
   fetchAllStories,
-  fetchStoriesByAssignee,
-  fetchStoriesBySprint,
   fetchDsrStoriesByTrack,
-  fetchStoriesByTrack,
+  findImportSnapshotConflicts,
   importStories,
+  type ImportSnapshotConflict,
   recordToSavePayload,
   statusDefaultPercent,
   regenerateStoryTitle,
@@ -18,15 +19,19 @@ import {
   storiesToRecords,
   storyRowKey,
   todayIsoDate,
+  updateSprintDates,
   updateStory,
   type JiraStoryRecord,
 } from "@/api/stories";
 import { clearLegacyAuthStorage } from "@/auth/session";
 import { useSessionInactivity } from "@/auth/useSessionInactivity";
+import { DateRangePicker } from "@/components/intake/DateRangePicker";
 import { RovoRequestSidebar } from "@/components/intake/RovoRequestSidebar";
 import { AppSidebar } from "@/components/layout/AppSidebar";
 import { LoginPage } from "@/components/LoginPage";
 import { SignupPage } from "@/components/SignUpPage";
+import { CadenceDeckPage } from "@/components/CadenceDeckPage";
+import { ViewCadencePage } from "@/components/ViewCadencePage";
 import { WSRReportPanel } from "@/components/WSRReportPanel";
 import { WSRTemplateSelector } from "@/components/WSRTemplateSelector";
 import { ViewWSRPage } from "@/components/ViewWSRPage";
@@ -152,6 +157,111 @@ function isSprintOutsideCurrentWeek(
   return endDate < currentWeekStart || startDate > currentWeekEnd;
 }
 
+function sprintScopeKey(
+  row: Pick<JiraIssue, "project_key" | "sprint_name">,
+): string | null {
+  const name = String(row.sprint_name ?? "").trim();
+  const projectKey = String(row.project_key ?? "").trim().toUpperCase();
+  if (!name || !projectKey) return null;
+  return `${projectKey}\0${name.toLowerCase()}`;
+}
+
+function sprintDurationKey(
+  row: Pick<JiraIssue, "sprint_start_date" | "sprint_end_date">,
+): string | null {
+  if (!hasText(row.sprint_start_date) || !hasText(row.sprint_end_date)) {
+    return null;
+  }
+  const start = String(row.sprint_start_date).trim().slice(0, 10);
+  const end = String(row.sprint_end_date).trim().slice(0, 10);
+  if (!parseIsoDate(start) || !parseIsoDate(end)) return null;
+  return `${start}|${end}`;
+}
+
+type SprintDurationConflictGroup = {
+  project_key: string;
+  sprint_name: string;
+  variants: {
+    sprint_start_date: string;
+    sprint_end_date: string;
+    jira_keys: string[];
+  }[];
+};
+
+function analyzeSprintDurationConflicts(rows: JiraIssue[]): SprintDurationConflictGroup[] {
+  const buckets = new Map<
+    string,
+    {
+      project_key: string;
+      sprint_name: string;
+      byDuration: Map<string, { start: string; end: string; keys: Set<string> }>;
+    }
+  >();
+
+  for (const row of rows) {
+    if (isMissingSprintInfo(row)) continue;
+    const scope = sprintScopeKey(row);
+    const duration = sprintDurationKey(row);
+    const jiraKey = String(row.jira_key ?? "").trim();
+    if (!scope || !duration || !jiraKey) continue;
+
+    const [projectKey, sprintNameLower] = scope.split("\0");
+    const entry =
+      buckets.get(scope) ??
+      (() => {
+        const created = {
+          project_key: projectKey,
+          sprint_name: String(row.sprint_name ?? "").trim(),
+          byDuration: new Map<string, { start: string; end: string; keys: Set<string> }>(),
+        };
+        buckets.set(scope, created);
+        return created;
+      })();
+    void sprintNameLower;
+
+    const [start, end] = duration.split("|");
+    const variant =
+      entry.byDuration.get(duration) ??
+      (() => {
+        const v = { start, end, keys: new Set<string>() };
+        entry.byDuration.set(duration, v);
+        return v;
+      })();
+    variant.keys.add(jiraKey);
+  }
+
+  const conflicts: SprintDurationConflictGroup[] = [];
+  for (const entry of buckets.values()) {
+    if (entry.byDuration.size <= 1) continue;
+    conflicts.push({
+      project_key: entry.project_key,
+      sprint_name: entry.sprint_name,
+      variants: [...entry.byDuration.values()].map((v) => ({
+        sprint_start_date: v.start,
+        sprint_end_date: v.end,
+        jira_keys: [...v.keys].sort(),
+      })),
+    });
+  }
+  return conflicts.sort((a, b) =>
+    `${a.project_key}:${a.sprint_name}`.localeCompare(`${b.project_key}:${b.sprint_name}`),
+  );
+}
+
+function rowHasSprintDurationConflict(
+  row: JiraIssue,
+  groups: SprintDurationConflictGroup[],
+): boolean {
+  const scope = sprintScopeKey(row);
+  const jiraKey = String(row.jira_key ?? "").trim();
+  if (!scope || !jiraKey) return false;
+  return groups.some(
+    (g) =>
+      `${g.project_key.toUpperCase()}\0${g.sprint_name.toLowerCase()}` === scope &&
+      g.variants.some((v) => v.jira_keys.includes(jiraKey)),
+  );
+}
+
 type StoryStatus = "To Do" | "In Progress" | "In Review" | "Done" | "Blocked";
 
 /** Maps a raw status to a known story status, or null when it has no mapping. */
@@ -169,6 +279,13 @@ function parseIsoDate(s: string): Date | null {
   if (!s?.trim()) return null;
   const d = new Date(s.includes("T") ? s.trim() : `${s.trim()}T12:00:00`);
   return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function localDateToIso(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
 }
 
 function getDateAssigned(row: JiraIssue): string {
@@ -235,7 +352,14 @@ function statusCompletionPct(rows: JiraIssue[]): number {
   const done = rows.filter((r) => normalizeStatus(r.status) === "Done").length;
   return Math.round((done / rows.length) * 100);
 }
-type Page = "intake" | "complete-stories" | "view-dsr" | "wsr-generate" | "wsr-view";
+type Page =
+  | "intake"
+  | "complete-stories"
+  | "view-dsr"
+  | "wsr-generate"
+  | "wsr-view"
+  | "cadence-generate"
+  | "cadence-view";
 
 // ─── WSR types ────────────────────────────────────────────────────
 interface WsrStory {
@@ -300,6 +424,70 @@ function projectIdForTrackName(
   if (t.projectId) return t.projectId;
   const code = t.codes[0]?.toUpperCase();
   return catalog.find((c) => c.project_key.toUpperCase() === code)?.project_id ?? null;
+}
+
+function storyBoardRowMatchesTrack(
+  row: JiraStoryRecord,
+  filterTrack: string,
+  uiTracks: ImportedTrack[],
+): boolean {
+  if (!filterTrack) return true;
+  const track = uiTracks.find((x) => x.name === filterTrack);
+  if (!track) return false;
+  if (track.projectId != null && row.project_id != null) {
+    return row.project_id === track.projectId;
+  }
+  const codes = new Set(track.codes.map((c) => c.trim().toUpperCase()).filter(Boolean));
+  const pk = (row.project_key ?? "").trim().toUpperCase();
+  return codes.size === 0 || (pk !== "" && codes.has(pk));
+}
+
+/** All active Story Board filters combine with AND (track + assignee + sprint + search). */
+function storyBoardRowMatchesFilters(
+  row: JiraStoryRecord,
+  filters: {
+    filterTrack: string;
+    filterAssignee: string;
+    filterSprintId: string;
+    search: string;
+  },
+  uiTracks: ImportedTrack[],
+): boolean {
+  if (!storyBoardRowMatchesTrack(row, filters.filterTrack, uiTracks)) return false;
+  if (filters.filterAssignee && (row.assignee ?? "") !== filters.filterAssignee) return false;
+  if (filters.filterSprintId) {
+    const sprintId = Number(filters.filterSprintId);
+    if (!Number.isFinite(sprintId) || row.sprint_id !== sprintId) return false;
+  }
+  if (filters.search) {
+    const q = filters.search.toLowerCase();
+    if (
+      !row.jira_key?.toLowerCase().includes(q) &&
+      !row.title?.toLowerCase().includes(q) &&
+      !row.summary?.toLowerCase().includes(q) &&
+      !row.assignee?.toLowerCase().includes(q) &&
+      !row.description?.toLowerCase().includes(q)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sprintOptionsFromRecords(
+  rows: JiraStoryRecord[],
+): { id: number; label: string }[] {
+  const sprintMap = new Map<number, string>();
+  for (const row of rows) {
+    if (row.sprint_id == null) continue;
+    const name = row.sprint_name?.trim() || `Sprint ${row.sprint_id}`;
+    const pk = row.project_key?.trim();
+    const label = pk ? `${name} · ${pk}` : name;
+    sprintMap.set(row.sprint_id, label);
+  }
+  return [...sprintMap.entries()]
+    .map(([id, label]) => ({ id, label }))
+    .sort((a, b) => a.label.localeCompare(b.label));
 }
 
 /** Unique tracks from story rows (latest snapshot per key is enough for the filter list). */
@@ -1237,12 +1425,14 @@ function DSREntryPage({
   trackCatalog,
   onTracksChanged,
   isPmo,
+  teamName,
 }: {
   onImportComplete: (rows: JiraIssue[], tracks: ImportedTrack[]) => void;
   onViewSavedTickets: () => void;
   trackCatalog: TrackListItem[];
   onTracksChanged: () => void;
   isPmo: boolean;
+  teamName: string;
 }) {
   const [step, setStep] = useState(1);
   const [jsonText, setJsonText] = useState("");
@@ -1264,6 +1454,16 @@ function DSREntryPage({
   const [dragging, setDragging] = useState(false);
   // Out-of-week confirmation dialog state
   const [showOutOfWeekConfirm, setShowOutOfWeekConfirm] = useState(false);
+  const [showSprintDurationConflict, setShowSprintDurationConflict] = useState(false);
+  const [showDuplicateImportModal, setShowDuplicateImportModal] = useState(false);
+  const [duplicateImportConflicts, setDuplicateImportConflicts] = useState<
+    ImportSnapshotConflict[]
+  >([]);
+  const [highlightDuplicateKeys, setHighlightDuplicateKeys] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [preflightingImport, setPreflightingImport] = useState(false);
+  const prevSprintConflictCountRef = useRef(0);
 
   /** Core import logic: applies sprint defaults, saves stories, and advances to step 3.
    *  When `autoDeleteOutOfWeek` is true, stories outside the current week are removed before saving. */
@@ -1308,6 +1508,33 @@ function DSREntryPage({
       setImportError(err instanceof Error ? err.message : "Import failed");
     } finally {
       setImporting(false);
+    }
+  };
+
+  const beginImportAfterChecks = async () => {
+    setPreflightingImport(true);
+    setImportError("");
+    try {
+      const conflicts = await findImportSnapshotConflicts(parsedRows);
+      if (conflicts.length > 0) {
+        setDuplicateImportConflicts(conflicts);
+        setHighlightDuplicateKeys(new Set(conflicts.map((c) => c.jira_key)));
+        setShowDuplicateImportModal(true);
+        return;
+      }
+      setHighlightDuplicateKeys(new Set());
+      const outOfWeekStories = parsedRows.filter(
+        (r) => !isMissingSprintInfo(r) && isSprintOutsideCurrentWeek(r),
+      );
+      if (outOfWeekStories.length > 0) {
+        setShowOutOfWeekConfirm(true);
+        return;
+      }
+      await doImport(parsedRows);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : "Import preflight failed");
+    } finally {
+      setPreflightingImport(false);
     }
   };
 
@@ -1384,17 +1611,50 @@ function DSREntryPage({
     parseJson(text);
   };
 
-  const filtered = parsedRows.filter((r) => {
-    if (!search) return true;
-    const q = search.toLowerCase();
-    return (
-      r.jira_key?.toLowerCase().includes(q) ||
-      r.summary?.toLowerCase().includes(q) ||
-      r.description?.toLowerCase().includes(q) ||
-      r.assignee?.toLowerCase().includes(q) ||
-      (r.story_points != null && String(r.story_points).includes(q))
-    );
-  });
+  const filtered = useMemo(() => {
+    return parsedRows
+      .map((row, rowIdx) => ({ row, rowIdx }))
+      .filter(({ row }) => {
+        if (!search) return true;
+        const q = search.toLowerCase();
+        return (
+          row.jira_key?.toLowerCase().includes(q) ||
+          row.summary?.toLowerCase().includes(q) ||
+          row.description?.toLowerCase().includes(q) ||
+          row.assignee?.toLowerCase().includes(q) ||
+          (row.story_points != null && String(row.story_points).includes(q))
+        );
+      });
+  }, [parsedRows, search]);
+
+  const sprintDurationConflicts = useMemo(
+    () => analyzeSprintDurationConflicts(parsedRows),
+    [parsedRows],
+  );
+  const sprintDurationConflictCount = sprintDurationConflicts.length;
+
+  useEffect(() => {
+    if (step !== 2) {
+      prevSprintConflictCountRef.current = 0;
+      return;
+    }
+    if (
+      sprintDurationConflictCount > 0 &&
+      prevSprintConflictCountRef.current === 0
+    ) {
+      setShowSprintDurationConflict(true);
+    }
+    prevSprintConflictCountRef.current = sprintDurationConflictCount;
+  }, [sprintDurationConflictCount, step]);
+
+  const selectRowsByJiraKeys = useCallback((keys: Iterable<string>) => {
+    const wanted = new Set(keys);
+    const next = new Set<number>();
+    parsedRows.forEach((row, rowIdx) => {
+      if (wanted.has(row.jira_key)) next.add(rowIdx);
+    });
+    setSelectedRows(next);
+  }, [parsedRows]);
 
   // Stories whose status from the intake JSON can't be mapped to a known story status.
   const unmappedCount = parsedRows.filter((r) => normalizeStatus(r.status) === null).length;
@@ -1473,6 +1733,9 @@ function DSREntryPage({
         return { ...r, [col]: val };
       }),
     );
+    if (col === "sprint_name" || col === "sprint_start_date" || col === "sprint_end_date") {
+      setShowSprintDurationConflict(false);
+    }
   };
 
   const COLS: {
@@ -1757,6 +2020,40 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
             </div>
           )}
 
+          {sprintDurationConflictCount > 0 && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 px-6 py-2.5 bg-red-50 border-b border-red-200 text-xs text-red-700"
+            >
+              <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+              <span>
+                <strong>
+                  {sprintDurationConflictCount}{" "}
+                  {sprintDurationConflictCount === 1 ? "sprint has" : "sprints have"} conflicting durations
+                </strong>{" "}
+                for the same sprint name on a track. Align sprint start/end dates across all rows with that
+                sprint before generating the report.
+              </span>
+            </div>
+          )}
+
+          {highlightDuplicateKeys.size > 0 && !showDuplicateImportModal && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 px-6 py-2.5 bg-red-50 border-b border-red-200 text-xs text-red-700"
+            >
+              <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+              <span>
+                <strong>
+                  {highlightDuplicateKeys.size}{" "}
+                  {highlightDuplicateKeys.size === 1 ? "story already exists" : "stories already exist"}
+                </strong>{" "}
+                in the database for this snapshot date. Remove them from the table or delete the rows in the DB
+                before generating.
+              </span>
+            </div>
+          )}
+
           {/* Table */}
           <div className="flex-1 overflow-auto">
             <table className="w-full text-xs border-collapse">
@@ -1769,7 +2066,7 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                       onChange={(e) => {
                         if (e.target.checked)
                           setSelectedRows(
-                            new Set(filtered.map((_, i) => i)),
+                            new Set(filtered.map(({ rowIdx }) => rowIdx)),
                           );
                         else setSelectedRows(new Set());
                       }}
@@ -1789,21 +2086,30 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((row, i) => {
+                {filtered.map(({ row, rowIdx }, displayIndex) => {
                   const isMissingSprint = isMissingSprintInfo(row);
                   const isOutsideCurrentWeek =
                     !isMissingSprint && isSprintOutsideCurrentWeek(row);
+                  const isSprintConflict = rowHasSprintDurationConflict(
+                    row,
+                    sprintDurationConflicts,
+                  );
+                  const isDuplicateSnapshot = highlightDuplicateKeys.has(row.jira_key);
                   return (
                   <tr
-                    key={i}
+                    key={`${row.jira_key}-${rowIdx}`}
                     className={`border-b border-gray-100 hover:bg-brand-red/10/30 ${
                       normalizeStatus(row.status) === null
                         ? "bg-red-50 outline outline-1 -outline-offset-1 outline-red-300"
+                        : isDuplicateSnapshot
+                          ? "bg-red-50/90 outline outline-1 -outline-offset-1 outline-red-400"
+                        : isSprintConflict
+                          ? "bg-orange-50 outline outline-1 -outline-offset-1 outline-orange-400"
                         : isMissingSprint
                           ? "bg-amber-50/60 outline outline-1 -outline-offset-1 outline-amber-300"
                           : isOutsideCurrentWeek
                             ? "bg-gradient-to-r from-yellow-50 via-yellow-100/70 to-amber-100/60 outline outline-1 -outline-offset-1 outline-yellow-400"
-                            : selectedRows.has(i)
+                            : selectedRows.has(rowIdx)
                               ? "bg-brand-red/10"
                               : ""
                     }`}
@@ -1811,25 +2117,25 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                     <td className="px-3 py-2">
                       <input
                         type="checkbox"
-                        checked={selectedRows.has(i)}
-                        onChange={() => toggleRow(i)}
+                        checked={selectedRows.has(rowIdx)}
+                        onChange={() => toggleRow(rowIdx)}
                         className="rounded"
                       />
                     </td>
                     <td className="px-2 py-2 text-gray-400">
-                      {i + 1}
+                      {displayIndex + 1}
                     </td>
                     {COLS.map((c) => {
                       const val = row[c.key];
                       const isEditing =
-                        editCell?.row === i &&
+                        editCell?.row === rowIdx &&
                         editCell?.col === c.key;
                       if (c.key === "status")
                         return (
                           <td key={c.key} className="px-3 py-2 whitespace-nowrap">
                             <DsrEditableStatus
                               value={String(val ?? "")}
-                              onSave={(v) => updateCell(i, "status", v)}
+                              onSave={(v) => updateCell(rowIdx, "status", v)}
                             />
                             {normalizeStatus(row.status) === null && (
                               <div
@@ -1854,7 +2160,7 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                           <td key={c.key} className="px-3 py-2">
                             <DsrEditablePriority
                               value={String(val ?? "")}
-                              onSave={(v) => updateCell(i, "priority", v)}
+                              onSave={(v) => updateCell(rowIdx, "priority", v)}
                             />
                           </td>
                         );
@@ -1866,12 +2172,12 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                                 autoFocus
                                 defaultValue={String(val ?? "")}
                                 onBlur={(e) => {
-                                  updateCell(i, c.key, e.target.value);
+                                  updateCell(rowIdx, c.key, e.target.value);
                                   setEditCell(null);
                                 }}
                                 onKeyDown={(e) => {
                                   if (e.key === "Enter") {
-                                    updateCell(i, c.key, e.currentTarget.value);
+                                    updateCell(rowIdx, c.key, e.currentTarget.value);
                                     setEditCell(null);
                                   }
                                 }}
@@ -1881,7 +2187,7 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                               <span
                                 className="block truncate cursor-text text-gray-700"
                                 title={String(val ?? "")}
-                                onClick={() => setEditCell({ row: i, col: c.key })}
+                                onClick={() => setEditCell({ row: rowIdx, col: c.key })}
                               >
                                 {val != null && val !== "" ? String(val) : <span className="text-gray-300">—</span>}
                               </span>
@@ -1896,6 +2202,11 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                                 ⚠️ Sprint is outside the current week
                               </div>
                             )}
+                            {isSprintConflict && (
+                              <div className="mt-0.5 text-[10px] text-orange-800 font-medium">
+                                ⚠️ Conflicting sprint duration for this name
+                              </div>
+                            )}
                           </td>
                         );
                       if (c.key === "sprint_start_date" || c.key === "sprint_end_date")
@@ -1907,12 +2218,12 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                                 type="date"
                                 defaultValue={String(val ?? "").slice(0, 10)}
                                 onBlur={(e) => {
-                                  updateCell(i, c.key, e.target.value);
+                                  updateCell(rowIdx, c.key, e.target.value);
                                   setEditCell(null);
                                 }}
                                 onKeyDown={(e) => {
                                   if (e.key === "Enter") {
-                                    updateCell(i, c.key, e.currentTarget.value);
+                                    updateCell(rowIdx, c.key, e.currentTarget.value);
                                     setEditCell(null);
                                   }
                                 }}
@@ -1922,7 +2233,7 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                               <span
                                 className="block truncate cursor-text text-gray-700"
                                 title={String(val ?? "")}
-                                onClick={() => setEditCell({ row: i, col: c.key })}
+                                onClick={() => setEditCell({ row: rowIdx, col: c.key })}
                               >
                                 {hasText(val) ? String(val) : <span className="text-gray-300">—</span>}
                               </span>
@@ -1935,7 +2246,7 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                             key={c.key}
                             className="px-3 py-2 text-center"
                             onClick={() =>
-                              setEditCell({ row: i, col: c.key })
+                              setEditCell({ row: rowIdx, col: c.key })
                             }
                           >
                             {isEditing ? (
@@ -1946,12 +2257,12 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                                 step={0.5}
                                 defaultValue={val != null ? String(val) : ""}
                                 onBlur={(e) => {
-                                  updateCell(i, c.key, e.target.value);
+                                  updateCell(rowIdx, c.key, e.target.value);
                                   setEditCell(null);
                                 }}
                                 onKeyDown={(e) => {
                                   if (e.key === "Enter") {
-                                    updateCell(i, c.key, e.currentTarget.value);
+                                    updateCell(rowIdx, c.key, e.currentTarget.value);
                                     setEditCell(null);
                                   }
                                 }}
@@ -1972,7 +2283,7 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                           key={c.key}
                           className={`px-3 py-2 ${isLongText ? "max-w-md" : ""}`}
                           onClick={() =>
-                            setEditCell({ row: i, col: c.key })
+                            setEditCell({ row: rowIdx, col: c.key })
                           }
                         >
                           {isEditing ? (
@@ -1983,7 +2294,7 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                                 rows={3}
                                 onBlur={(e) => {
                                   updateCell(
-                                    i,
+                                    rowIdx,
                                     c.key,
                                     e.target.value,
                                   );
@@ -1992,7 +2303,7 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                                 onKeyDown={(e) => {
                                   if (e.key === "Enter" && e.ctrlKey) {
                                     updateCell(
-                                      i,
+                                      rowIdx,
                                       c.key,
                                       e.currentTarget.value,
                                     );
@@ -2007,7 +2318,7 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                               defaultValue={String(val ?? "")}
                               onBlur={(e) => {
                                 updateCell(
-                                  i,
+                                  rowIdx,
                                   c.key,
                                   e.target.value,
                                 );
@@ -2016,7 +2327,7 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                               onKeyDown={(e) => {
                                 if (e.key === "Enter") {
                                   updateCell(
-                                    i,
+                                    rowIdx,
                                     c.key,
                                     e.currentTarget.value,
                                   );
@@ -2078,35 +2389,166 @@ Or a plain array of ticket objects (tracks are inferred from project keys).`}
                   Fix {unmappedCount} unmapped {unmappedCount === 1 ? "status" : "statuses"} to continue
                 </span>
               ) : null}
+              {sprintDurationConflictCount > 0 ? (
+                <span className="text-xs text-orange-700 font-medium">
+                  Fix conflicting sprint durations to continue
+                </span>
+              ) : null}
               <button
-                disabled={importing || parsedRows.length === 0 || unmappedCount > 0}
-                title={unmappedCount > 0 ? "Select a valid status for the highlighted rows first" : undefined}
+                disabled={importing || preflightingImport || parsedRows.length === 0 || unmappedCount > 0}
+                title={
+                  unmappedCount > 0
+                    ? "Select a valid status for the highlighted rows first"
+                    : undefined
+                }
                 onClick={() => {
                   if (unmappedCount > 0) return;
-                  // Check for stories whose sprint falls outside the current week
-                  const outOfWeekStories = parsedRows.filter(
-                    (r) => !isMissingSprintInfo(r) && isSprintOutsideCurrentWeek(r),
-                  );
-                  if (outOfWeekStories.length > 0) {
-                    // Show confirmation dialog instead of proceeding directly
-                    setShowOutOfWeekConfirm(true);
-                  } else {
-                    void doImport(parsedRows);
+                  if (sprintDurationConflictCount > 0) {
+                    setShowSprintDurationConflict(true);
+                    return;
                   }
+                  void beginImportAfterChecks();
                 }}
                 className="px-5 py-2 bg-brand-orange text-white rounded-lg text-sm font-medium hover:bg-brand-orange-hover disabled:opacity-60 disabled:cursor-not-allowed"
               >
-                {importing ? "Saving & generating titles…" : "Generate Report →"}
+                {importing
+                  ? "Saving & generating titles…"
+                  : preflightingImport
+                    ? "Checking database…"
+                    : "Generate Report →"}
               </button>
             </div>
           </div>
         </div>
       )}
         </div>
-        <RovoRequestSidebar trackCatalog={trackCatalog} onTracksChanged={onTracksChanged} isPmo={isPmo} />
+        <RovoRequestSidebar
+          trackCatalog={trackCatalog}
+          onTracksChanged={onTracksChanged}
+          isPmo={isPmo}
+          teamName={teamName}
+        />
       </div>
 
       {/* ── Out-of-week confirmation dialog ───────────────────────── */}
+      {showSprintDurationConflict && sprintDurationConflicts.length > 0 && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
+            <div className="bg-white rounded-xl shadow-2xl w-full max-w-lg mx-4 overflow-hidden max-h-[90vh] flex flex-col">
+              <div className="flex items-start gap-3 px-6 pt-6 pb-4">
+                <div className="flex-shrink-0 w-10 h-10 rounded-full bg-orange-100 flex items-center justify-center">
+                  <AlertCircle className="w-5 h-5 text-orange-600" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-base font-semibold text-gray-900">
+                    Conflicting Sprint Durations
+                  </h2>
+                  <p className="text-sm text-gray-500 mt-0.5">
+                    The same sprint name is used with different start/end dates on this track. Align
+                    the dates before generating the report.
+                  </p>
+                </div>
+              </div>
+              <div className="px-6 pb-3 overflow-y-auto flex-1 min-h-0 space-y-3">
+                {sprintDurationConflicts.map((group) => (
+                  <div
+                    key={`${group.project_key}:${group.sprint_name}`}
+                    className="border border-orange-200 rounded-lg bg-orange-50/50 p-3 text-xs"
+                  >
+                    <p className="font-semibold text-orange-900">
+                      {group.project_key} · {group.sprint_name}
+                    </p>
+                    <ul className="mt-2 space-y-2">
+                      {group.variants.map((variant) => (
+                        <li key={`${variant.sprint_start_date}-${variant.sprint_end_date}`}>
+                          <span className="text-orange-800 font-medium">
+                            {variant.sprint_start_date} → {variant.sprint_end_date}
+                          </span>
+                          <span className="text-orange-700/80">
+                            {" "}
+                            ({variant.jira_keys.length}{" "}
+                            {variant.jira_keys.length === 1 ? "story" : "stories"}:{" "}
+                            {variant.jira_keys.slice(0, 5).join(", ")}
+                            {variant.jira_keys.length > 5 ? "…" : ""})
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+              <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-gray-100 bg-gray-50">
+                <button
+                  type="button"
+                  onClick={() => setShowSprintDurationConflict(false)}
+                  className="px-5 py-2 bg-brand-orange text-white rounded-lg text-sm font-medium hover:bg-brand-orange-hover"
+                >
+                  OK — Fix Sprint Dates
+                </button>
+              </div>
+            </div>
+          </div>
+      )}
+
+      {showDuplicateImportModal && duplicateImportConflicts.length > 0 && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
+            <div className="bg-white rounded-xl shadow-2xl w-full max-w-lg mx-4 overflow-hidden max-h-[90vh] flex flex-col">
+              <div className="flex items-start gap-3 px-6 pt-6 pb-4">
+                <div className="flex-shrink-0 w-10 h-10 rounded-full bg-red-100 flex items-center justify-center">
+                  <AlertCircle className="w-5 h-5 text-red-600" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-base font-semibold text-gray-900">
+                    Stories Already in Database
+                  </h2>
+                  <p className="text-sm text-gray-500 mt-0.5">
+                    {duplicateImportConflicts.length}{" "}
+                    {duplicateImportConflicts.length === 1 ? "row matches" : "rows match"} an
+                    existing jira_key + snapshot_date. Remove them from this import or delete them in
+                    the database first.
+                  </p>
+                </div>
+              </div>
+              <div className="px-6 pb-3 overflow-y-auto flex-1 min-h-0">
+                <ul className="space-y-1.5">
+                  {duplicateImportConflicts.map((c) => (
+                    <li
+                      key={`${c.jira_key}::${c.snapshot_date}`}
+                      className="flex items-center gap-2 text-xs text-gray-700 bg-red-50 border border-red-200 rounded-md px-3 py-1.5"
+                    >
+                      <span className="font-mono font-semibold text-red-700 flex-shrink-0">
+                        {c.jira_key}
+                      </span>
+                      <span className="text-red-600/80 flex-shrink-0">snapshot {c.snapshot_date}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-gray-100 bg-gray-50">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDuplicateImportModal(false);
+                  }}
+                  className="px-4 py-2 border border-gray-300 rounded-lg text-sm font-medium text-gray-700 hover:bg-gray-100"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    selectRowsByJiraKeys(duplicateImportConflicts.map((c) => c.jira_key));
+                    setShowDuplicateImportModal(false);
+                  }}
+                  className="px-5 py-2 bg-brand-orange text-white rounded-lg text-sm font-medium hover:bg-brand-orange-hover"
+                >
+                  Select {duplicateImportConflicts.length}{" "}
+                  {duplicateImportConflicts.length === 1 ? "Row" : "Rows"} for Deletion
+                </button>
+              </div>
+            </div>
+          </div>
+      )}
+
       {showOutOfWeekConfirm && (() => {
         const outOfWeekRows = parsedRows.filter(
           (r) => !isMissingSprintInfo(r) && isSprintOutsideCurrentWeek(r),
@@ -2234,105 +2676,53 @@ function SavedTicketsPage({
   });
   const tableScrollRef = useRef<HTMLDivElement>(null);
 
-  // Track filter options + sprint catalog (latest snapshot per jira_key only).
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const fullLatest = await fetchAllStories({ latestOnly: true });
-        if (cancelled) return;
-        const catalog = storiesToLatestRecords(fullLatest.stories);
-        setDbTrackList(tracksFromStoryRecords(catalog));
-        const sprintMap = new Map<number, string>();
-        for (const s of catalog) {
-          if (s.sprint_id != null && s.sprint_name) {
-            sprintMap.set(s.sprint_id, s.sprint_name);
-          }
-        }
-        setSprintCatalog(
-          [...sprintMap.entries()].map(([id, label]) => ({ id, label })).sort((a, b) => a.label.localeCompare(b.label)),
-        );
-      } catch {
-        if (!cancelled) setDbTrackList([]);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
+  // Load account-scoped latest stories once; filters combine client-side (AND).
+  const reloadStoryBoard = useCallback(async () => {
+    setLoading(true);
+    setFetchError("");
+    try {
+      const response = await fetchAllStories({ latestOnly: true });
+      const catalog = storiesToLatestRecords(response.stories);
+      setAllData(sortStoryVersions(catalog));
+      setDbTrackList(tracksFromStoryRecords(catalog));
+      setSprintCatalog(sprintOptionsFromRecords(catalog));
+    } catch (err) {
+      setFetchError(err instanceof Error ? err.message : "Failed to load stories");
+      setAllData([]);
+      setDbTrackList([]);
+      setSprintCatalog([]);
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      setLoading(true);
-      setFetchError("");
-      try {
-        const versionOpts = { latestOnly: true as const };
-        let response = await fetchAllStories(versionOpts);
-        if (filterSprintId) {
-          response = await fetchStoriesBySprint(Number(filterSprintId), versionOpts);
-        } else if (filterAssignee) {
-          response = await fetchStoriesByAssignee(filterAssignee, versionOpts);
-        } else if (filterTrack) {
-          const tracksForFilter = enrichTracksWithCatalog(
-            dbTrackList.length > 0 ? dbTrackList : catalogToImportedTracks(trackCatalog),
-            trackCatalog,
-          );
-          const pid = projectIdForTrackName(filterTrack, tracksForFilter, trackCatalog);
-          if (pid) response = await fetchStoriesByTrack(pid, versionOpts);
-        }
-
-        if (!cancelled) {
-          setAllData(sortStoryVersions(storiesToLatestRecords(response.stories)));
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setFetchError(err instanceof Error ? err.message : "Failed to load stories");
-          setAllData([]);
-        }
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [filterTrack, filterAssignee, filterSprintId, dbTrackList, trackCatalog]);
+    void reloadStoryBoard();
+  }, [reloadStoryBoard, trackCatalog]);
 
   const reporteeMap = useMemo(() => buildReporteeMap(uiTracks, allData as JiraIssue[]), [uiTracks, allData]);
 
-  const assignees = [...new Set(allData.map((d) => d.assignee))].filter(Boolean);
+  const assignees = useMemo(
+    () =>
+      [...new Set(allData.map((d) => d.assignee).filter(Boolean) as string[])].sort((a, b) =>
+        a.localeCompare(b),
+      ),
+    [allData],
+  );
 
-  const filtered = sortStoryVersions(allData.filter((d) => {
-    if (filterTrack && !filterSprintId && !filterAssignee) {
-      const codes = new Set(
-        (uiTracks.find((x) => x.name === filterTrack)?.codes ?? []).map((c) => c.toUpperCase()),
-      );
-      if (codes.size > 0 && !codes.has((d.project_key ?? "").toUpperCase())) return false;
-    }
-    if (filterAssignee && filterTrack) {
-      const codes = new Set(
-        (uiTracks.find((x) => x.name === filterTrack)?.codes ?? []).map((c) => c.toUpperCase()),
-      );
-      if (codes.size > 0 && !codes.has((d.project_key ?? "").toUpperCase())) return false;
-    }
-    if (filterSprintId && filterTrack) {
-      const codes = new Set(
-        (uiTracks.find((x) => x.name === filterTrack)?.codes ?? []).map((c) => c.toUpperCase()),
-      );
-      if (codes.size > 0 && !codes.has((d.project_key ?? "").toUpperCase())) return false;
-    }
-    if (search) {
-      const q = search.toLowerCase();
-      if (
-        !d.jira_key?.toLowerCase().includes(q) &&
-        !d.title?.toLowerCase().includes(q) &&
-        !d.assignee?.toLowerCase().includes(q) &&
-        !d.description?.toLowerCase().includes(q)
-      ) return false;
-    }
-    return true;
-  }));
+  const filtered = useMemo(
+    () =>
+      sortStoryVersions(
+        allData.filter((row) =>
+          storyBoardRowMatchesFilters(
+            row,
+            { filterTrack, filterAssignee, filterSprintId, search },
+            uiTracks,
+          ),
+        ),
+      ),
+    [allData, filterTrack, filterAssignee, filterSprintId, search, uiTracks],
+  );
 
   const totalDone = filtered.filter((d) => normalizeStatus(d.status) === "Done").length;
   const totalInProgress = filtered.filter((d) => ["In Progress", "In Review"].includes(normalizeStatus(d.status))).length;
@@ -3643,14 +4033,98 @@ function activeSprintLabelsForDsrDate(
   return [...names].sort((a, b) => a.localeCompare(b));
 }
 
+function sprintIsoBoundsForName(
+  rows: JiraStoryRecord[],
+  sprintName: string,
+): { startIso: string | null; endIso: string | null } {
+  const sub = rows.filter((r) => r.sprint_name === sprintName);
+  const starts = sub.map((r) => r.sprint_start_date).filter(Boolean) as string[];
+  const ends = sub.map((r) => r.sprint_end_date).filter(Boolean) as string[];
+  if (!starts.length && !ends.length) {
+    return { startIso: null, endIso: null };
+  }
+  const minS = starts.length
+    ? starts.reduce((a, b) => (a <= b ? a : b))
+    : null;
+  const maxE = ends.length
+    ? ends.reduce((a, b) => (a >= b ? a : b))
+    : null;
+  return { startIso: minS, endIso: maxE };
+}
+
+type DsrActiveSprintMeta = {
+  name: string;
+  range: string;
+  startIso: string | null;
+  endIso: string | null;
+};
+
 function activeSprintMetaForDsrDate(
   rows: JiraStoryRecord[],
   dsrDate: string,
-): { name: string; range: string }[] {
+): DsrActiveSprintMeta[] {
   return activeSprintLabelsForDsrDate(rows, dsrDate).map((name) => ({
     name,
     range: sprintDateRangeForName(rows as JiraIssue[], name),
+    ...sprintIsoBoundsForName(rows, name),
   }));
+}
+
+function ViewDsrSprintRangeEditor({
+  sprint,
+  projectId,
+  disabled,
+  onSaved,
+  onError,
+}: {
+  sprint: DsrActiveSprintMeta;
+  projectId: number;
+  disabled?: boolean;
+  onSaved: (sprintName: string, startIso: string, endIso: string) => void;
+  onError: (message: string) => void;
+}) {
+  const [saving, setSaving] = useState(false);
+  const start = useMemo(
+    () => (sprint.startIso ? parseIsoDate(sprint.startIso) : null),
+    [sprint.startIso],
+  );
+  const end = useMemo(
+    () => (sprint.endIso ? parseIsoDate(sprint.endIso) : null),
+    [sprint.endIso],
+  );
+
+  const handleRangeChange = async (rangeStart: Date, rangeEnd: Date) => {
+    const startIso = localDateToIso(rangeStart);
+    const endIso = localDateToIso(rangeEnd);
+    setSaving(true);
+    onError("");
+    try {
+      await updateSprintDates(projectId, sprint.name, {
+        sprint_start_date: startIso,
+        sprint_end_date: endIso,
+      });
+      onSaved(sprint.name, startIso, endIso);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Failed to update sprint dates");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-1 max-w-full px-2.5 py-1.5 rounded-lg bg-gray-50 border border-gray-200 text-xs">
+      <span className="font-semibold text-gray-800 shrink-0">{sprint.name}</span>
+      <DateRangePicker
+        start={start}
+        end={end}
+        onChange={(s, e) => void handleRangeChange(s, e)}
+        className={disabled || saving ? "opacity-60 pointer-events-none" : ""}
+      />
+      {saving ? (
+        <span className="text-[10px] text-gray-400 shrink-0">Saving…</span>
+      ) : null}
+    </div>
+  );
 }
 
 function sortDsrDisplayRows(rows: JiraStoryRecord[]): JiraStoryRecord[] {
@@ -3707,6 +4181,19 @@ function ViewDSRPage({ track }: { track: ImportedTrack }) {
   const allData = savedRows as JiraIssue[];
 
   const activeSprintMeta = activeSprintMetaForDsrDate(savedRows, dsrDate);
+
+  const applySprintDatePatch = useCallback(
+    (sprintName: string, startIso: string, endIso: string) => {
+      setRows((prev) =>
+        prev.map((row) =>
+          row.sprint_name === sprintName
+            ? { ...row, sprint_start_date: startIso, sprint_end_date: endIso }
+            : row,
+        ),
+      );
+    },
+    [],
+  );
 
   const overallPct = statusCompletionPct(displayRows);
   const doneCount = displayRows.filter((r) => normalizeStatus(r.status) === "Done").length;
@@ -3865,15 +4352,14 @@ function ViewDSRPage({ track }: { track: ImportedTrack }) {
           {activeSprintMeta.length > 0 ? (
             <div className="flex flex-wrap gap-2">
               {activeSprintMeta.map((sprint) => (
-                <div
+                <ViewDsrSprintRangeEditor
                   key={sprint.name}
-                  className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 max-w-full px-2.5 py-1.5 rounded-lg bg-gray-50 border border-gray-200 text-xs"
-                >
-                  <span className="font-semibold text-gray-800">{sprint.name}</span>
-                  {sprint.range ? (
-                    <span className="text-gray-500">{sprint.range}</span>
-                  ) : null}
-                </div>
+                  sprint={sprint}
+                  projectId={track.projectId ?? 0}
+                  disabled={!track.projectId || loading}
+                  onSaved={applySprintDatePatch}
+                  onError={setSaveError}
+                />
               ))}
             </div>
           ) : (
@@ -4088,8 +4574,7 @@ function ViewDSRPage({ track }: { track: ImportedTrack }) {
 
 export default function App() {
   // In-memory only — refresh always returns to the login screen
-  const [authUser, setAuthUser] = useState<string | null>(null);
-  const [authIsPmo, setAuthIsPmo] = useState(false);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authScreen, setAuthScreen] = useState<"login" | "signup">("login");
   const [signupSuccessMsg, setSignupSuccessMsg] = useState<string | undefined>(undefined);
   const [page, setPage] = useState<Page>("intake");
@@ -4099,18 +4584,21 @@ export default function App() {
   const [savedTracks, setSavedTracks] = useState<ImportedTrack[]>(() => initialBundle.tracks);
   const [trackCatalog, setTrackCatalog] = useState<TrackListItem[]>([]);
   const [wsrOpen, setWsrOpen] = useState(false);
+  const [cadenceOpen, setCadenceOpen] = useState(false);
   const [dsrOpen, setDsrOpen] = useState(false);
   const [selectedDsrTrack, setSelectedDsrTrack] = useState<ImportedTrack | null>(null);
 
   const refreshTrackCatalog = useCallback(async () => {
+    const team = authUser?.team_name;
+    if (!team) return [];
     try {
-      const { tracks } = await fetchTeamTracks("HEB");
+      const { tracks } = await fetchTeamTracks(team);
       setTrackCatalog(tracks);
       return tracks;
     } catch {
       return [];
     }
-  }, []);
+  }, [authUser?.team_name]);
 
   useEffect(() => {
     clearLegacyAuthStorage();
@@ -4121,10 +4609,10 @@ export default function App() {
     void refreshTrackCatalog();
   }, [authUser, refreshTrackCatalog]);
 
-  const handleLoginSuccess = useCallback((user: { username: string; is_pmo: boolean }) => {
+  const handleLoginSuccess = useCallback((user: AuthUser) => {
     setSignupSuccessMsg(undefined);
-    setAuthUser(user.username);
-    setAuthIsPmo(user.is_pmo);
+    setAuthUser(user);
+    setAuthSession(user);
     setAuthScreen("login");
   }, []);
 
@@ -4136,7 +4624,7 @@ export default function App() {
 
   const handleLogout = useCallback(() => {
     setAuthUser(null);
-    setAuthIsPmo(false);
+    setAuthSession(null);
     setAuthScreen("login");
     setPage("intake");
   }, []);
@@ -4201,6 +4689,8 @@ export default function App() {
         setDsrOpen={setDsrOpen}
         wsrOpen={wsrOpen}
         setWsrOpen={setWsrOpen}
+        cadenceOpen={cadenceOpen}
+        setCadenceOpen={setCadenceOpen}
         selectedDsrTrackId={selectedDsrTrack?.id}
         setSelectedDsrTrackId={(id) => {
           const track = dsrTrackList.find((t) => t.id === id);
@@ -4210,8 +4700,8 @@ export default function App() {
         onRefreshTracks={() => {
           void refreshTrackCatalog();
         }}
-        authUser={authUser}
-        isPmo={authIsPmo}
+        authUser={authUser?.username ?? ""}
+        isPmo={authUser?.is_pmo ?? false}
         onLogout={handleLogout}
       />
 
@@ -4223,7 +4713,8 @@ export default function App() {
             onViewSavedTickets={() => setPage("complete-stories")}
             trackCatalog={trackCatalog}
             onTracksChanged={() => { void refreshTrackCatalog(); }}
-            isPmo={authIsPmo}
+            isPmo={authUser.is_pmo}
+            teamName={authUser.team_name}
           />
         ) : page === "complete-stories" ? (
           <SavedTicketsPage tracks={savedTracks} trackCatalog={trackCatalog} />
@@ -4239,6 +4730,10 @@ export default function App() {
           <GenerateWSRPage />
         ) : page === "wsr-view" ? (
           <ViewWSRPage />
+        ) : page === "cadence-generate" ? (
+          <CadenceDeckPage />
+        ) : page === "cadence-view" ? (
+          <ViewCadencePage />
         ) : null}
       </main>
     </div>

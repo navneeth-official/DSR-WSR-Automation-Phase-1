@@ -1,6 +1,7 @@
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.constants.key_activities import normalize_key_activities_source
 from app.constants.projects import CANONICAL_PROJECT_KEYS
 from app.models.project import Project
 
@@ -46,6 +47,14 @@ class ProjectRepository:
         stmt = select(Project).order_by(Project.project_name)
         return list(self.db.scalars(stmt).all())
 
+    def list_by_team_id(self, team_id: int) -> list[Project]:
+        stmt = (
+            select(Project)
+            .where(Project.team_id == team_id)
+            .order_by(Project.project_name, Project.project_id)
+        )
+        return list(self.db.scalars(stmt).all())
+
     def get_all_active(self) -> list[Project]:
         stmt = (
             select(Project)
@@ -60,17 +69,29 @@ class ProjectRepository:
             project.is_active = is_active
             self.db.commit()
 
+    def set_key_activities_status_source(self, project_id: int, source: str) -> None:
+        project = self.get_by_id(project_id)
+        if project is not None:
+            project.key_activities_status_source = normalize_key_activities_source(source)
+            self.db.commit()
+
     def create(
         self,
         *,
         project_key: str,
         project_name: str,
         is_active: bool = True,
+        team_id: int | None = None,
+        key_activities_status_source: str = "in_progress",
     ) -> Project:
         project = Project(
             project_key=project_key,
             project_name=project_name,
             is_active=is_active,
+            team_id=team_id,
+            key_activities_status_source=normalize_key_activities_source(
+                key_activities_status_source
+            ),
         )
         self.db.add(project)
         self.db.commit()
@@ -82,14 +103,22 @@ class ProjectRepository:
         *,
         project_key: str | None,
         project_name: str,
+        team_id: int | None = None,
     ) -> Project:
         """Find project by key or insert a new row with the next project_id."""
         key = normalize_project_key(project_key, project_name)
         project = self.get_by_key(key)
 
         if project is None:
-            project = Project(project_key=key, project_name=project_name)
+            project = Project(
+                project_key=key,
+                project_name=project_name,
+                team_id=team_id,
+            )
             self.db.add(project)
+            self.db.flush()
+        elif team_id is not None and project.team_id is None:
+            project.team_id = team_id
             self.db.flush()
         elif project.project_name != project_name:
             project.project_name = project_name

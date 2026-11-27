@@ -48,6 +48,9 @@ WSR_TEMPLATES_DIR = OUTPUT_DIR / "wsr_templates"
 WSR_TEMPLATE_DRAFT_FILENAME = "WSR_TEMPLATE_DRAFT.pptx"
 WSR_TEMPLATE_DRAFT_PPT = OUTPUT_DIR / WSR_TEMPLATE_DRAFT_FILENAME
 WSR_TEMPLATE_DRAFT_META = OUTPUT_DIR / "WSR_TEMPLATE_DRAFT.json"
+CADENCE_TEMPLATES_DIR = OUTPUT_DIR / "cadence_templates"
+CADENCE_TEMPLATE_DRAFT_PPT = OUTPUT_DIR / "CADENCE_TEMPLATE_DRAFT.pptx"
+CADENCE_TEMPLATE_DRAFT_META = OUTPUT_DIR / "CADENCE_TEMPLATE_DRAFT.json"
 PPT_BUILDER = SCRIPTS_DIR / "update_delivery_status.py"
 
 DEFAULT_CONTENT_JSON = OUTPUT_DIR / "ppt_content.json"
@@ -152,6 +155,77 @@ def wsr_manifest_path(start_date: date, end_date: date) -> Path:
     return OUTPUT_DIR / f"{stem}_manifest.json"
 
 
+def cadence_project_suffix(project_ids: list[int]) -> str:
+    """Stable filename fragment for selected tracks."""
+    return "_".join(str(pid) for pid in sorted(project_ids))
+
+
+def cadence_stem(start_date: date, end_date: date, project_ids: list[int]) -> str:
+    return (
+        f"Cadence_{start_date.isoformat()}_{end_date.isoformat()}"
+        f"_{cadence_project_suffix(project_ids)}"
+    )
+
+
+def cadence_variant_suffix(variant: int) -> str:
+    if variant <= 1:
+        return ""
+    return f"_v{variant}"
+
+
+def cadence_manifest_path(
+    start_date: date, end_date: date, project_ids: list[int]
+) -> Path:
+    return OUTPUT_DIR / f"{cadence_stem(start_date, end_date, project_ids)}_manifest.json"
+
+
+def cadence_preview_dir(
+    start_date: date, end_date: date, project_ids: list[int], *, variant: int = 1
+) -> Path:
+    stem = (
+        f"{cadence_stem(start_date, end_date, project_ids)}"
+        f"{cadence_variant_suffix(variant)}"
+    )
+    return OUTPUT_DIR / f"{stem}_slides"
+
+
+class CadenceOutputPaths:
+    def __init__(self, ppt_path: Path, meta_path: Path) -> None:
+        self.ppt_path = ppt_path
+        self.meta_path = meta_path
+
+
+def cadence_output_paths(
+    start_date: date,
+    end_date: date,
+    project_ids: list[int],
+    *,
+    variant: int = 1,
+) -> CadenceOutputPaths:
+    stem = (
+        f"{cadence_stem(start_date, end_date, project_ids)}"
+        f"{cadence_variant_suffix(variant)}"
+    )
+    return CadenceOutputPaths(
+        ppt_path=OUTPUT_DIR / f"{stem}.pptx",
+        meta_path=OUTPUT_DIR / f"{stem}.json",
+    )
+
+
+def cadence_sharepoint_meta_path(
+    start_date: date,
+    end_date: date,
+    project_ids: list[int],
+    *,
+    variant: int = 1,
+) -> Path:
+    stem = (
+        f"{cadence_stem(start_date, end_date, project_ids)}"
+        f"{cadence_variant_suffix(variant)}"
+    )
+    return OUTPUT_DIR / f"{stem}_sharepoint.json"
+
+
 def uploaded_wsr_template_preview_dir() -> Path:
     """Directory for rendered PNG previews of the legacy uploaded WSR template."""
     return OUTPUT_DIR / "WSR_UPLOADED_TEMPLATE_slides"
@@ -173,6 +247,22 @@ def wsr_template_ppt_path(template_id: str) -> Path:
 
 def wsr_template_meta_path(template_id: str) -> Path:
     return WSR_TEMPLATES_DIR / f"{template_id}.json"
+
+
+def cadence_template_preview_dir(template_id: str) -> Path:
+    return CADENCE_TEMPLATES_DIR / f"{template_id}_slides"
+
+
+def cadence_template_draft_preview_dir() -> Path:
+    return OUTPUT_DIR / "CADENCE_TEMPLATE_DRAFT_slides"
+
+
+def cadence_template_ppt_path(template_id: str) -> Path:
+    return CADENCE_TEMPLATES_DIR / f"{template_id}.pptx"
+
+
+def cadence_template_meta_path(template_id: str) -> Path:
+    return CADENCE_TEMPLATES_DIR / f"{template_id}.json"
 
 
 def ensure_output_dir() -> Path:

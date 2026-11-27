@@ -9,8 +9,6 @@ import { TrackEditorPanel } from "./TrackEditorPanel";
 import { DateRangePicker } from "./DateRangePicker";
 import { FloatingNotice, useFloatingNotice } from "@/components/ui/FloatingNotice";
 
-const DEFAULT_TEAM = "HEB";
-
 type SidebarTab = "rovo" | "assignees" | "tracks";
 
 const TAB_CONFIG: { id: SidebarTab; label: string; subtitle: string }[] = [
@@ -309,10 +307,12 @@ export function RovoRequestSidebar({
   trackCatalog,
   onTracksChanged,
   isPmo,
+  teamName,
 }: {
   trackCatalog: TrackListItem[];
   onTracksChanged: () => void;
   isPmo: boolean;
+  teamName: string;
 }) {
   const today = useMemo(() => {
     const d = new Date();
@@ -347,7 +347,7 @@ export function RovoRequestSidebar({
     setEmployeesLoading(true);
     setEmployeesError("");
 
-    void fetchEmployeesByTeam(DEFAULT_TEAM, { activeOnly: true })
+    void fetchEmployeesByTeam(teamName, { activeOnly: true })
       .then((response) => {
         if (cancelled) return;
         setEmployeeRows(response.employees);
@@ -366,7 +366,7 @@ export function RovoRequestSidebar({
     return () => {
       cancelled = true;
     };
-  }, [employeeRefreshKey]);
+  }, [employeeRefreshKey, teamName]);
 
   const assignees = useMemo(
     () => uniqueActiveAssigneeNames(employeeRows, trackCatalog, selectedTrackProjectId),
@@ -398,11 +398,24 @@ export function RovoRequestSidebar({
   const activityEndIso = activityEnd ? isoDate(activityEnd) : "YYYY-MM-DD";
   const snapshotIso = isoDate(today);
 
+  const rovoTrackRefs = useMemo(
+    () =>
+      trackCatalog
+        .filter(isCatalogTrackActive)
+        .map((t) => ({
+          project_key: t.project_key,
+          project_name: t.project_name,
+        }))
+        .sort((a, b) => a.project_name.localeCompare(b.project_name)),
+    [trackCatalog],
+  );
+
   const requestText = buildRovoRequestText({
     assignees,
     activityStart: activityStartIso,
     activityEnd: activityEndIso,
     snapshotDate: snapshotIso,
+    tracks: rovoTrackRefs,
   });
 
   const copyRequest = useCallback(async () => {
@@ -510,6 +523,7 @@ export function RovoRequestSidebar({
             ) : activeTab === "assignees" ? (
               <AssigneeEditorPanel
                 trackCatalog={trackCatalog}
+                teamName={teamName}
                 onChanged={handleAssigneeChanged}
               />
             ) : (

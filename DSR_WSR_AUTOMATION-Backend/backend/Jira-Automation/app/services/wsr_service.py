@@ -10,10 +10,13 @@ from sqlalchemy.orm import Session
 
 from app.paths import ensure_output_dir, wsr_preview_dir
 from app.services.ppt_content_builder import build_ppt_content
+from app.services.team_scope_service import TeamScopeService
 from app.services.ppt_content_preview import format_content_preview
 from app.services.wsr_preview_service import export_wsr_slide_previews
 from app.services import sharepoint_storage as storage
+from app.services.deck_thumbnail_service import ensure_first_slide_thumbnail
 from app.services import wsr_deck_store as deck_store
+from app.services.storage_team_context import team_name_query_suffix
 from app.services.wsr_template_upload_service import resolve_template_path
 from app.services.wsr_validation_service import run_wsr_validation  # noqa: F401 - re-exported
 from app.services.wsr_variant_service import (
@@ -65,6 +68,7 @@ def generate_wsr_deck(
     end_date: date,
     template_id: str,
     variant: int | None = None,
+    team_name: str | None = None,
 ) -> dict:
     """
     Build ppt_content.json and the PowerPoint deck for a WSR week.
@@ -88,10 +92,19 @@ def generate_wsr_deck(
     resolved_variant = variant or int(generation_check["variant"])
     paths = resolve_variant_paths(start_date, end_date, resolved_variant)
     template_path = resolve_template_path(template_id)
+    project_ids = None
+    if team_name and team_name.strip():
+        scoped = TeamScopeService(db).project_ids_for_team_name(team_name.strip())
+        if not scoped:
+            raise ValueError(
+                "No tracks are configured for this account; cannot generate WSR."
+            )
+        project_ids = scoped
     content = build_ppt_content(
         db,
         start_date=start_date,
         end_date=end_date,
+        project_ids=project_ids,
     )
 
     ensure_output_dir()
@@ -202,16 +215,23 @@ def list_generated_wsr_weeks() -> list[dict]:
                 continue
 
             preview_dir = wsr_preview_dir(start_date, end_date, variant=variant)
+            try:
+                if not paths.ppt_path.is_file():
+                    deck_store.ensure_local_deck(start_date, end_date, variant)
+                ensure_first_slide_thumbnail(paths.ppt_path, preview_dir)
+            except Exception:
+                pass
+
             slide_count = int(variant_info.get("slide_count") or 0) or _deck_slide_count(
                 paths.ppt_path, preview_dir
             )
 
-            # Thumbnails come from the local render cache only (never render in a list call).
             thumbnail_url: str | None = None
-            if preview_dir.is_dir() and any(preview_dir.glob("slide_*.png")):
+            if (preview_dir / "slide_01.png").is_file():
                 thumbnail_url = (
                     f"/api/wsr/preview/image?start_date={start_s}"
                     f"&end_date={end_s}&slide_index=1&variant={variant}"
+                    f"{team_name_query_suffix()}"
                 )
 
             generated_at = variant_info.get("generated_at") or remote_item.get(
@@ -233,7 +253,7 @@ def list_generated_wsr_weeks() -> list[dict]:
                     "thumbnail_url": thumbnail_url,
                     "download_url": (
                         f"/api/wsr/download?start_date={start_s}&end_date={end_s}"
-                        f"&variant={variant}"
+                        f"&variant={variant}{team_name_query_suffix()}"
                     ),
                     "cloud_web_url": cloud["cloud_web_url"],
                     "cloud_provider": cloud["cloud_provider"],

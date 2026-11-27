@@ -314,7 +314,7 @@ def test_download_replaces_file_only_for_valid_pptx(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(sp, "get_sharepoint_access_token", lambda: "token")
-    monkeypatch.setattr(sp, "_upload_folder", lambda: "Shared Documents/WSR")
+    monkeypatch.setattr(sp, "_decks_folder", lambda: "Shared Documents/WSR")
     monkeypatch.setattr(
         sp, "_build_sharepoint_item_url", lambda folder, filename: f"https://graph/{folder}/{filename}:"
     )
@@ -334,7 +334,7 @@ def test_download_replaces_file_only_for_valid_pptx(
 
 def test_metadata_normalises_item_and_maps_404(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sp, "get_sharepoint_access_token", lambda: "token")
-    monkeypatch.setattr(sp, "_upload_folder", lambda: "Shared Documents/WSR")
+    monkeypatch.setattr(sp, "_decks_folder", lambda: "Shared Documents/WSR")
     monkeypatch.setattr(sp, "_build_sharepoint_item_url", lambda folder, filename: "https://graph/x:")
 
     payload = {

@@ -51,7 +51,7 @@ class AuthService:
                 status_code=400,
                 detail=(
                     f"Unknown team '{team_name}'. "
-                    "Choose a valid team such as HEB or TFG."
+                    "Choose a valid account from the signup list."
                 ),
             )
 

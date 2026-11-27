@@ -1,8 +1,13 @@
+import { apiFetch } from "@/api/http";
+
+export type KeyActivitiesStatusSource = "in_progress" | "to_do";
+
 export interface TrackListItem {
   project_id: number;
   project_key: string;
   project_name: string;
   is_active?: boolean;
+  key_activities_status_source?: KeyActivitiesStatusSource;
 }
 
 export interface TrackResponse extends TrackListItem {
@@ -18,10 +23,12 @@ export interface TrackCreatePayload {
   project_key: string;
   project_name: string;
   is_active?: boolean;
+  key_activities_status_source?: KeyActivitiesStatusSource;
 }
 
 export interface TrackUpdatePayload {
-  is_active: boolean;
+  is_active?: boolean;
+  key_activities_status_source?: KeyActivitiesStatusSource;
 }
 
 export interface TeamTracksResponse {
@@ -84,8 +91,8 @@ async function parseError(res: Response): Promise<string> {
   return `Request failed (${res.status})`;
 }
 
-export async function fetchTeamTracks(teamName = "HEB"): Promise<TeamTracksResponse> {
-  const res = await fetch(`/api/teams/${encodeURIComponent(teamName)}/tracks`);
+export async function fetchTeamTracks(teamName: string): Promise<TeamTracksResponse> {
+  const res = await apiFetch(`/api/teams/${encodeURIComponent(teamName)}/tracks`);
   if (!res.ok) throw new Error(await parseError(res));
   return res.json() as Promise<TeamTracksResponse>;
 }
@@ -94,13 +101,13 @@ export async function fetchTracks(options?: {
   activeOnly?: boolean;
 }): Promise<TrackListResponse> {
   const qs = options?.activeOnly ? "?active_only=true" : "";
-  const res = await fetch(`/api/tracks${qs}`);
+  const res = await apiFetch(`/api/tracks${qs}`);
   if (!res.ok) throw new Error(await parseError(res));
   return res.json() as Promise<TrackListResponse>;
 }
 
 export async function createTrack(payload: TrackCreatePayload): Promise<TrackResponse> {
-  const res = await fetch("/api/tracks", {
+  const res = await apiFetch("/api/tracks", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -113,7 +120,7 @@ export async function updateTrack(
   trackId: number,
   payload: TrackUpdatePayload,
 ): Promise<TrackResponse> {
-  const res = await fetch(`/api/tracks/${trackId}`, {
+  const res = await apiFetch(`/api/tracks/${trackId}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),

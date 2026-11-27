@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Collection
 from datetime import date
 from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.constants.key_activities import (
+    KEY_ACTIVITIES_IN_PROGRESS,
+    KEY_ACTIVITIES_TO_DO,
+    normalize_key_activities_source,
+)
 from app.constants.ppt_mapping import (
     PPT_SLIDE_ORDER,
     PPT_SLIDE_TITLES,
     STATUS_TO_BUCKET,
 )
-from app.constants.story_status import normalize_status_text
+from app.constants.story_status import STATUS_TODO, normalize_status_text, resolve_status_id
+from app.repositories.project_repository import ProjectRepository
 from app.models.jira_story import JiraStory
 from app.repositories.employee_repository import EmployeeRepository
 from app.repositories.jira_story_repository import JiraStoryRepository
@@ -86,8 +93,20 @@ def _normalize_assignee(name: str | None) -> str:
     return (name or "").strip().lower()
 
 
-def _collect_inprogress_items(sections: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """Gather unique in-progress stories across sprint sections on one slide."""
+def _ka_items_field(status_source: str) -> str:
+    if normalize_key_activities_source(status_source) == KEY_ACTIVITIES_TO_DO:
+        return "todo_with_priority"
+    return "inprogress_with_priority"
+
+
+def _collect_ka_items(
+    sections: list[dict[str, Any]],
+    *,
+    status_source: str = KEY_ACTIVITIES_IN_PROGRESS,
+) -> list[dict[str, str]]:
+    """Gather unique priority-ordered stories for Key Activities across sprint sections."""
+    item_field = _ka_items_field(status_source)
+    fallback_list = "todo" if item_field == "todo_with_priority" else "inprogress"
     seen_jira: set[str] = set()
     seen_text: set[str] = set()
     items: list[dict[str, str]] = []
@@ -113,7 +132,7 @@ def _collect_inprogress_items(sections: list[dict[str, Any]]) -> list[dict[str, 
         })
 
     for section in sections:
-        rich = section.get("inprogress_with_priority") or []
+        rich = section.get(item_field) or []
         if rich:
             for raw in rich:
                 if isinstance(raw, dict):
@@ -131,10 +150,15 @@ def _collect_inprogress_items(sections: list[dict[str, Any]]) -> list[dict[str, 
                         jira_key="",
                     )
             continue
-        for story in section.get("inprogress") or []:
+        for story in section.get(fallback_list) or []:
             add_item(text=str(story), priority="Low", assignee="", jira_key="")
 
     return items
+
+
+def _collect_inprogress_items(sections: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Backward-compatible alias for in-progress Key Activities."""
+    return _collect_ka_items(sections, status_source=KEY_ACTIVITIES_IN_PROGRESS)
 
 
 def _track_member_names(db: Session, project_id: int) -> list[str]:
@@ -206,24 +230,24 @@ def _borrow_round_robin_from_donors(
     return None
 
 
-def key_activities_from_inprogress(
+def key_activities_for_track(
     sections: list[dict[str, Any]],
     *,
     track_members: list[str] | None = None,
+    status_source: str = KEY_ACTIVITIES_IN_PROGRESS,
 ) -> list[str]:
     """
   Build Key Activities for a track slide.
 
-  - Maximum bullets: number of active team members on the track (or unique in-progress
-    assignees when no roster is supplied).
-  - Minimum bullets: 1 when any in-progress story exists.
-  - One slot per team member when possible: each member's highest-priority in-progress
-    story (High, then Medium, then Low).
-  - Members without their own in-progress story receive a borrowed bullet from
-    donors already in KA, in round-robin order (one story per donor turn, each
-    donor's best remaining by priority).
+  - Maximum bullets: number of active team members on the track (or unique assignees
+    when no roster is supplied).
+  - Minimum bullets: 1 when any matching story exists (In Progress or To Do per track setting).
+  - One slot per team member when possible: each member's highest-priority story
+    (High, then Medium, then Low).
+  - Members without their own story receive a borrowed bullet from donors already in KA,
+    in round-robin order (one story per donor turn, each donor's best remaining by priority).
     """
-    items = _collect_inprogress_items(sections)
+    items = _collect_ka_items(sections, status_source=status_source)
     if not items:
         return []
 
@@ -301,6 +325,19 @@ def key_activities_from_inprogress(
     return result[:max_ka]
 
 
+def key_activities_from_inprogress(
+    sections: list[dict[str, Any]],
+    *,
+    track_members: list[str] | None = None,
+) -> list[str]:
+    """Backward-compatible alias: Key Activities from In Progress stories."""
+    return key_activities_for_track(
+        sections,
+        track_members=track_members,
+        status_source=KEY_ACTIVITIES_IN_PROGRESS,
+    )
+
+
 def _slide_order_key(project_key: str) -> tuple[int, str]:
     try:
         return (PPT_SLIDE_ORDER.index(project_key), project_key)
@@ -365,23 +402,35 @@ def build_slide_chunks(
         released: list[str] = []
         inprogress: list[str] = []
         inprogress_with_priority: list[dict[str, str]] = []
+        todo: list[str] = []
+        todo_with_priority: list[dict[str, str]] = []
         completed: list[str] = []
 
         for story in sorted(group_stories, key=lambda s: s.jira_key):
             title = _ppt_story_line(story)
             bucket = _bucket_story(story.status)
+            priority = (getattr(story, "priority", None) or "Low").strip()
+            assignee = (getattr(story, "assignee", None) or "").strip()
+            rich = {
+                "text": title,
+                "priority": priority,
+                "assignee": assignee,
+                "jira_key": story.jira_key,
+            }
             if bucket == "released":
                 released.append(title)
             elif bucket == "inprogress":
                 inprogress.append(title)
-                inprogress_with_priority.append({
-                    "text": title,
-                    "priority": (getattr(story, "priority", None) or "Low").strip(),
-                    "assignee": (getattr(story, "assignee", None) or "").strip(),
-                    "jira_key": story.jira_key,
-                })
+                inprogress_with_priority.append(rich)
             elif bucket == "completed":
                 completed.append(title)
+            else:
+                status_id = getattr(story, "status_id", None)
+                if status_id is None:
+                    status_id = resolve_status_id(getattr(story, "status", None))
+                if status_id == STATUS_TODO:
+                    todo.append(title)
+                    todo_with_priority.append(rich)
 
         if not released and not inprogress and not completed:
             continue
@@ -405,15 +454,23 @@ def build_slide_chunks(
             "released": released,
             "inprogress": inprogress,
             "inprogress_with_priority": inprogress_with_priority,
+            "todo": todo,
+            "todo_with_priority": todo_with_priority,
             "completed": completed,
         }
+        ka_source = normalize_key_activities_source(
+            getattr(project, "key_activities_status_source", None)
+        )
         chunks.append(
             {
                 "project_id": project_id,
                 "project_key": project_key,
                 "project_name": project_name,
                 "title": ppt_slide_title(project_key, project_name),
-                "key_activities": key_activities_from_inprogress([section_payload]),
+                "key_activities": key_activities_for_track(
+                    [section_payload],
+                    status_source=ka_source,
+                ),
                 **section_payload,
             }
         )
@@ -450,6 +507,8 @@ def group_chunks_by_slide_title(
             "released": list(chunk["released"]),
             "inprogress": list(chunk["inprogress"]),
             "inprogress_with_priority": list(chunk.get("inprogress_with_priority", [])),
+            "todo": list(chunk.get("todo", [])),
+            "todo_with_priority": list(chunk.get("todo_with_priority", [])),
             "completed": list(chunk["completed"]),
         }
         if title not in by_title:
@@ -464,15 +523,25 @@ def group_chunks_by_slide_title(
             order.append(title)
         by_title[title]["sections"].append(section)
 
+    projects = ProjectRepository(db) if db is not None else None
+
     for title in order:
         slide = by_title[title]
         track_members: list[str] | None = None
         project_id = slide.get("project_id")
+        ka_source = KEY_ACTIVITIES_IN_PROGRESS
         if db is not None and project_id is not None:
             track_members = _track_member_names(db, int(project_id))
-        slide["key_activities"] = key_activities_from_inprogress(
+            if projects is not None:
+                project = projects.get_by_id(int(project_id))
+                if project is not None:
+                    ka_source = normalize_key_activities_source(
+                        project.key_activities_status_source
+                    )
+        slide["key_activities"] = key_activities_for_track(
             slide["sections"],
             track_members=track_members,
+            status_source=ka_source,
         )
 
     return [by_title[t] for t in order]
@@ -487,6 +556,7 @@ def build_ppt_content(
     *,
     start_date: date,
     end_date: date,
+    project_ids: Collection[int] | None = None,
     merge_titles: bool = True,
     save_titles: bool = False,
     regenerate_titles: bool = False,
@@ -510,7 +580,9 @@ def build_ppt_content(
         )
 
     repo = JiraStoryRepository(db)
-    stories = repo.get_for_wsr_date_range(start_date, end_date)
+    stories = repo.get_for_wsr_date_range(
+        start_date, end_date, project_ids=project_ids
+    )
     if not stories:
         raise ValueError(
             f"No stories found for report period {start_date} to {end_date}."
@@ -541,6 +613,7 @@ def build_ppt_content(
     else:
         slides = chunks
         if db is not None:
+            projects = ProjectRepository(db)
             for slide in slides:
                 project_id = slide.get("project_id")
                 track_members = (
@@ -548,9 +621,17 @@ def build_ppt_content(
                     if project_id is not None
                     else None
                 )
-                slide["key_activities"] = key_activities_from_inprogress(
+                ka_source = KEY_ACTIVITIES_IN_PROGRESS
+                if project_id is not None:
+                    project = projects.get_by_id(int(project_id))
+                    if project is not None:
+                        ka_source = normalize_key_activities_source(
+                            project.key_activities_status_source
+                        )
+                slide["key_activities"] = key_activities_for_track(
                     [slide],
                     track_members=track_members,
+                    status_source=ka_source,
                 )
 
     return {

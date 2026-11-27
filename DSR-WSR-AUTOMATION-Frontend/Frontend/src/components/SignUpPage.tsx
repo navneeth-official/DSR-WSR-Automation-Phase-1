@@ -91,7 +91,7 @@ export function SignupPage({ onSuccess, onNavigateToLogin }: SignupPageProps) {
                   className="h-8 w-8 object-contain drop-shadow-md"
                 />
                 <p className="text-lg font-bold tracking-wide text-white">
-                  HEB Status Tracker
+                  Status Tracker
                 </p>
               </div>
               <p className="text-sm font-medium text-gray-200">Create an account</p>
@@ -130,7 +130,7 @@ export function SignupPage({ onSuccess, onNavigateToLogin }: SignupPageProps) {
                   htmlFor="signup-department"
                   className="text-sm font-medium text-gray-200"
                 >
-                  Department / Delivery Track
+                  Client account
                 </label>
                 <div className="relative">
                   <Building2 className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
@@ -146,10 +146,10 @@ export function SignupPage({ onSuccess, onNavigateToLogin }: SignupPageProps) {
                   >
                     <option value="" disabled className="bg-zinc-900 text-gray-500">
                       {teamsLoading
-                        ? "Loading departments…"
+                        ? "Loading accounts…"
                         : teams.length === 0
-                          ? "No departments available"
-                          : "Select your department"}
+                          ? "No accounts available"
+                          : "Select your account"}
                     </option>
                     {teams.map((team) => (
                       <option

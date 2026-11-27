@@ -2,7 +2,14 @@ import { useCallback, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, LogOut, Ticket, Upload } from "lucide-react";
 import g10xLogo from "@/assets/g10x-logo.png";
 
-type AppPage = "intake" | "complete-stories" | "view-dsr" | "wsr-generate" | "wsr-view";
+type AppPage =
+  | "intake"
+  | "complete-stories"
+  | "view-dsr"
+  | "wsr-generate"
+  | "wsr-view"
+  | "cadence-generate"
+  | "cadence-view";
 
 interface DsrTrack {
   id: string;
@@ -16,6 +23,8 @@ interface AppSidebarProps {
   setDsrOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
   wsrOpen: boolean;
   setWsrOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
+  cadenceOpen: boolean;
+  setCadenceOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
   selectedDsrTrackId: string | undefined;
   setSelectedDsrTrackId: (id: string) => void;
   dsrTrackList: DsrTrack[];
@@ -51,6 +60,8 @@ export function AppSidebar({
   setDsrOpen,
   wsrOpen,
   setWsrOpen,
+  cadenceOpen,
+  setCadenceOpen,
   selectedDsrTrackId,
   setSelectedDsrTrackId,
   dsrTrackList,
@@ -145,7 +156,7 @@ export function AppSidebar({
             }`}
           >
             <p className="truncate text-sm font-bold leading-tight text-white">
-              HEB Status Tracker
+              Status Tracker
             </p>
             <p className="text-xs leading-tight text-white/40">DSR · WSR</p>
           </div>
@@ -343,6 +354,107 @@ export function AppSidebar({
                   </svg>
                   View WSR
                 </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <button
+              type="button"
+              title="Cadence Deck"
+              onClick={() => {
+                if (!expanded) {
+                  expandSidebar();
+                  setCadenceOpen(true);
+                  return;
+                }
+                setCadenceOpen((o) => !o);
+              }}
+              className={navBtnClass(page === "cadence-generate" || page === "cadence-view")}
+            >
+              {iconSlot(
+                <svg
+                  className="h-4 w-4 flex-shrink-0"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  stroke="currentColor"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"
+                  />
+                </svg>,
+              )}
+              <span className={labelClass()}>Cadence Deck</span>
+              <ChevronDown
+                className={`h-3.5 w-3.5 flex-shrink-0 transition-all duration-200 ${
+                  expanded
+                    ? "mr-2 opacity-100"
+                    : "mr-0 w-0 overflow-hidden opacity-0"
+                } ${
+                  cadenceOpen || page === "cadence-generate" || page === "cadence-view"
+                    ? "rotate-180"
+                    : ""
+                }`}
+              />
+            </button>
+
+            <div
+              className={submenuShellClass(
+                cadenceOpen || page === "cadence-generate" || page === "cadence-view",
+              )}
+            >
+              <div className="min-h-0 overflow-hidden">
+                <div className={`${submenuContainerClass} space-y-0.5`}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPage("cadence-generate");
+                      setCadenceOpen(true);
+                    }}
+                    className={subItemClass(page === "cadence-generate")}
+                  >
+                    <svg
+                      className="h-3.5 w-3.5 flex-shrink-0"
+                      fill="none"
+                      viewBox="0 0 24 24"
+                      stroke="currentColor"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeWidth={2}
+                        d="M12 4v16m8-8H4"
+                      />
+                    </svg>
+                    Generate Cadence
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPage("cadence-view");
+                      setCadenceOpen(true);
+                    }}
+                    className={subItemClass(page === "cadence-view")}
+                  >
+                    <svg
+                      className="h-3.5 w-3.5 flex-shrink-0"
+                      fill="none"
+                      viewBox="0 0 24 24"
+                      stroke="currentColor"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeWidth={2}
+                        d="M4 6h16M4 10h16M4 14h16M4 18h16"
+                      />
+                    </svg>
+                    View Cadence
+                  </button>
                 </div>
               </div>
             </div>

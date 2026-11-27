@@ -1,4 +1,5 @@
 import type { PresentationDocument } from "@/components/ppt-editor/types";
+import { apiFetch, withTeamScopeQuery } from "@/api/http";
 
 export interface WsrContentSection {
   sprint_name: string;
@@ -178,13 +179,13 @@ export async function checkWsrGeneration(
 ): Promise<WsrGenerationCheckResponse> {
   const params = weekParams(startDate, endDate);
   params.set("template_id", templateId);
-  const res = await fetch(`/api/wsr/generate/check?${params.toString()}`);
+  const res = await apiFetch(`/api/wsr/generate/check?${params.toString()}`);
   if (!res.ok) throw new Error(await parseError(res));
   return res.json() as Promise<WsrGenerationCheckResponse>;
 }
 
 export async function fetchWsrWeeks(): Promise<WsrWeekListResponse> {
-  const res = await fetch("/api/wsr/weeks");
+  const res = await apiFetch("/api/wsr/weeks");
   if (!res.ok) throw new Error(await parseError(res));
   return res.json() as Promise<WsrWeekListResponse>;
 }
@@ -194,7 +195,7 @@ export async function fetchWsrWeek(
   endDate: string,
   variant = 1,
 ): Promise<WsrGenerateResponse | null> {
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/wsr/week?${weekParams(startDate, endDate, variant).toString()}`,
   );
   if (res.status === 404) return null;
@@ -205,7 +206,7 @@ export async function fetchWsrWeek(
 export async function startWsrJob(
   payload: WsrGenerateRequest,
 ): Promise<WsrJobStartResponse> {
-  const res = await fetch("/api/wsr/generate", {
+  const res = await apiFetch("/api/wsr/generate", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -221,7 +222,7 @@ export async function fetchWsrStatus(
   startDate: string,
   endDate: string,
 ): Promise<WsrStatusResponse> {
-  const res = await fetch(`/api/wsr/status?${weekParams(startDate, endDate).toString()}`);
+  const res = await apiFetch(`/api/wsr/status?${weekParams(startDate, endDate).toString()}`);
   if (!res.ok) throw new Error(await parseError(res));
   return res.json() as Promise<WsrStatusResponse>;
 }
@@ -269,7 +270,7 @@ export async function fetchWsrPreviewSlides(
   endDate: string,
   variant = 1,
 ): Promise<WsrPreviewSlide[]> {
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/wsr/preview/slides?${weekParams(startDate, endDate, variant).toString()}`,
   );
   if (!res.ok) throw new Error(await parseError(res));
@@ -281,7 +282,9 @@ export function wsrDownloadUrl(
   endDate: string,
   variant = 1,
 ): string {
-  return `/api/wsr/download?${weekParams(startDate, endDate, variant).toString()}`;
+  return withTeamScopeQuery(
+    `/api/wsr/download?${weekParams(startDate, endDate, variant).toString()}`,
+  );
 }
 
 export function wsrTemplateThumbnailUrl(templateId: string): string {
@@ -290,14 +293,14 @@ export function wsrTemplateThumbnailUrl(templateId: string): string {
     slide_index: "1",
     thumb: "1",
   });
-  return `/api/wsr/template/preview/image?${params.toString()}`;
+  return withTeamScopeQuery(`/api/wsr/template/preview/image?${params.toString()}`);
 }
 
 export async function fetchEditorDeck(
   startDate: string,
   endDate: string,
 ): Promise<PresentationDocument> {
-  const res = await fetch(`/api/wsr/editor/deck?${weekParams(startDate, endDate).toString()}`);
+  const res = await apiFetch(`/api/wsr/editor/deck?${weekParams(startDate, endDate).toString()}`);
   if (!res.ok) throw new Error(await parseError(res));
   return res.json() as Promise<PresentationDocument>;
 }
@@ -307,7 +310,7 @@ export async function saveEditorDeck(
   endDate: string,
   document: PresentationDocument,
 ): Promise<void> {
-  const res = await fetch(`/api/wsr/editor/deck?${weekParams(startDate, endDate).toString()}`, {
+  const res = await apiFetch(`/api/wsr/editor/deck?${weekParams(startDate, endDate).toString()}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ document }),
@@ -320,7 +323,7 @@ export async function exportEditorDeck(
   endDate: string,
   document: PresentationDocument,
 ): Promise<Blob> {
-  const res = await fetch(`/api/wsr/editor/export?${weekParams(startDate, endDate).toString()}`, {
+  const res = await apiFetch(`/api/wsr/editor/export?${weekParams(startDate, endDate).toString()}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ document }),
@@ -340,7 +343,7 @@ export async function syncEditorDeck(
   endDate: string,
   document: PresentationDocument,
 ): Promise<EditorSyncResponse> {
-  const res = await fetch(`/api/wsr/editor/sync?${weekParams(startDate, endDate).toString()}`, {
+  const res = await apiFetch(`/api/wsr/editor/sync?${weekParams(startDate, endDate).toString()}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ document }),
@@ -350,14 +353,14 @@ export async function syncEditorDeck(
 }
 
 export async function fetchWsrTemplate(): Promise<WsrTemplateInfo | null> {
-  const res = await fetch("/api/wsr/template");
+  const res = await apiFetch("/api/wsr/template");
   if (!res.ok) throw new Error(await parseError(res));
   const data = (await res.json()) as WsrTemplateInfo | null;
   return data;
 }
 
 export async function fetchWsrTemplates(): Promise<WsrTemplateListResponse> {
-  const res = await fetch("/api/wsr/templates");
+  const res = await apiFetch("/api/wsr/templates");
   if (!res.ok) throw new Error(await parseError(res));
   return res.json() as Promise<WsrTemplateListResponse>;
 }
@@ -368,7 +371,7 @@ export async function fetchWsrTemplatePreviewSlides(
   const params = new URLSearchParams();
   if (templateId) params.set("template_id", templateId);
   const query = params.toString();
-  const res = await fetch(`/api/wsr/template/preview/slides${query ? `?${query}` : ""}`);
+  const res = await apiFetch(`/api/wsr/template/preview/slides${query ? `?${query}` : ""}`);
   if (!res.ok) throw new Error(await parseError(res));
   return res.json() as Promise<WsrPreviewSlide[]>;
 }
@@ -376,7 +379,7 @@ export async function fetchWsrTemplatePreviewSlides(
 export async function stageWsrTemplate(file: File): Promise<WsrTemplateStageResponse> {
   const formData = new FormData();
   formData.append("file", file);
-  const res = await fetch("/api/wsr/template/stage", {
+  const res = await apiFetch("/api/wsr/template/stage", {
     method: "POST",
     body: formData,
   });
@@ -385,20 +388,20 @@ export async function stageWsrTemplate(file: File): Promise<WsrTemplateStageResp
 }
 
 export async function saveStagedWsrTemplate(): Promise<WsrTemplateItem> {
-  const res = await fetch("/api/wsr/template/save", { method: "POST" });
+  const res = await apiFetch("/api/wsr/template/save", { method: "POST" });
   if (!res.ok) throw new Error(await parseError(res));
   return res.json() as Promise<WsrTemplateItem>;
 }
 
 export async function cancelStagedWsrTemplate(): Promise<void> {
-  const res = await fetch("/api/wsr/template/draft", { method: "DELETE" });
+  const res = await apiFetch("/api/wsr/template/draft", { method: "DELETE" });
   if (!res.ok) throw new Error(await parseError(res));
 }
 
 export async function uploadWsrTemplate(file: File): Promise<WsrTemplateUploadResponse> {
   const formData = new FormData();
   formData.append("file", file);
-  const res = await fetch("/api/wsr/template/upload", {
+  const res = await apiFetch("/api/wsr/template/upload", {
     method: "POST",
     body: formData,
   });
@@ -475,7 +478,7 @@ export async function fetchWsrValidationReport(
   endDate: string,
   variant = 1,
 ): Promise<WsrValidationReport | null> {
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/wsr/validation-report?${weekParams(startDate, endDate, variant).toString()}`,
   );
   if (res.status === 404) return null;
@@ -488,7 +491,7 @@ export async function fetchWsrAnnotations(
   endDate: string,
   variant = 1,
 ): Promise<WsrAnnotationItem[]> {
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/wsr/annotations?${weekParams(startDate, endDate, variant).toString()}`,
   );
   if (!res.ok) throw new Error(await parseError(res));
@@ -500,7 +503,7 @@ export async function fetchWsrValidationStatus(
   endDate: string,
   variant = 1,
 ): Promise<WsrValidationStatus> {
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/wsr/validation-status?${weekParams(startDate, endDate, variant).toString()}`,
   );
   if (!res.ok) throw new Error(await parseError(res));
@@ -513,7 +516,7 @@ export async function runWsrValidation(
   endDate: string,
   variant = 1,
 ): Promise<WsrValidationStatus> {
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/wsr/validation/run?${weekParams(startDate, endDate, variant).toString()}`,
     { method: "POST" },
   );
@@ -550,7 +553,7 @@ export async function revalidateWsrDeck(options: {
   fromSharepoint?: boolean;
   force?: boolean;
 }): Promise<WsrRevalidateResponse> {
-  const res = await fetch("/api/wsr/revalidate", {
+  const res = await apiFetch("/api/wsr/revalidate", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -574,7 +577,7 @@ export function wsrAnnotationImageUrl(
 ): string {
   const params = weekParams(startDate, endDate, variant);
   params.set("filename", filename);
-  return `/api/wsr/annotation-image?${params.toString()}`;
+  return withTeamScopeQuery(`/api/wsr/annotation-image?${params.toString()}`);
 }
 
 /** Rendered PNG of a plain slide (`slideNumber` is 1-based). */
@@ -586,5 +589,5 @@ export function wsrPreviewImageUrl(
 ): string {
   const params = weekParams(startDate, endDate, variant);
   params.set("slide_index", String(slideNumber));
-  return `/api/wsr/preview/image?${params.toString()}`;
+  return withTeamScopeQuery(`/api/wsr/preview/image?${params.toString()}`);
 }
